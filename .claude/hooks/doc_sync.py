@@ -145,9 +145,10 @@ def cited_paths(root, document, deadline, tracked=frozenset()):
             plausible = PATH_NAME.fullmatch(token) and (
                 FILE_SUFFIX.fullmatch(path.suffix) or (len(parts) > 1 and (root / parts[0]).is_dir())
             )
-            if not path.is_file():
+            if not path.is_file() and ("/" in token or FILE_SUFFIX.fullmatch(path.suffix)):
                 suffix = "/" + token
-                found = sorted(name for name in tracked if name.endswith(suffix))
+                found = sorted(name for name in tracked if name.endswith(suffix)
+                               and not (root / name).is_symlink() and (root / name).is_file())
                 if found:
                     for name in found:
                         if (title, name) not in seen:
@@ -205,7 +206,8 @@ def document_checks(root, deadline):
             check_time(deadline)
             if not (root / path).is_file():
                 missing.append((doc, title, path))
-            if path in changed.get(latest.get(doc), ()):
+            # Only code drifts a document; a document named by another has its own checks.
+            if not path.endswith(".md") and path in changed.get(latest.get(doc), ()):
                 drift.append((doc, title, path))
     cards = [(name, sorted(touched)) for name, paths, base in card_refs
              if (touched := paths.intersection(changed.get(base, ())))]

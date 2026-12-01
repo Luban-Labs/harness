@@ -131,6 +131,19 @@ class DocSyncTest(HookCase):
         self.assertIn("lib/gone.py", missing)
         self.assertNotIn("decision.py", missing)
 
+    def test_documents_naming_documents_or_symlinks_do_not_drift(self):
+        self.write("docs/design.md", "# Design\n`docs/other.md` 与 `grilling` 与 `skills/grilling`\n")
+        self.write("docs/other.md", "# Other\n")
+        self.write(".agents/skills/grilling/SKILL.md", "x\n")
+        (self.root / "skills").mkdir()
+        (self.root / "skills/grilling").symlink_to("../.agents/skills/grilling")
+        self.commit("initial")
+        self.write("docs/other.md", "# Other\n改了\n")
+        self.commit("change the other document")
+        self.assertNotIn("点名了改过文件的文档", self.stop())
+        missing = self.lint().stdout.split("找不到的路径", 1)[1].split("\n\n", 1)[0]
+        self.assertNotIn("「Design」 → grilling", missing)
+
     def test_stop_caps_each_list_and_lint_reports_full_rundown(self):
         self.write(TABLE, "".join(card(f"判断{i}") for i in range(4)) + card("断链卡", "src/gone.py"))
         docs = ["AGENTS.md", "docs/a.md", "docs/b.md", "docs/nested/c.md"]
