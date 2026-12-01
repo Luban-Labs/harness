@@ -250,35 +250,6 @@ def _safe_without_follow(root, path, *, allow_leaf_link=False):
     return True
 
 
-def _routing_table():
-    """Extract the fixed harness route from the installation template."""
-    lines = (HARNESS / "templates/AGENTS.md").read_text(encoding="utf-8").splitlines()
-    heading = next((i for i, line in enumerate(lines)
-                    if re.fullmatch(r"#{1,6}\s+路由表\s*", line)), None)
-    if heading is None:
-        raise ValueError("templates/AGENTS.md 缺少路由表")
-    table = []
-    for line in lines[heading + 1:]:
-        if not line.strip() and not table:
-            continue
-        if not line.startswith("|"):
-            if table:
-                break
-            continue
-        if "[示例：" not in line and "[占位：" not in line:
-            table.append(line)
-    if (len(table) < 3 or "docs/rules/harness.md" not in "\n".join(table)
-            or any(token in "\n".join(table) for token in ("[示例：", "[占位："))):
-        raise ValueError("templates/AGENTS.md 的固定路由行不完整")
-    return lines[heading] + "\n\n" + "\n".join(table) + "\n"
-
-
-def _route_target(row):
-    """Return the 读 cell of a Markdown table row."""
-    cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
-    return cells[-1]
-
-
 def _missing_routes(text, routing_table):
     """Return (insert line index, fixed rows) the first 路由表 of text lacks, matched by the 读 cell."""
     table = [line for line in routing_table.splitlines() if line.startswith("|")]
@@ -294,8 +265,8 @@ def _missing_routes(text, routing_table):
         end += 1
     if end == start:
         return heading + 1, ["", *table, ""]
-    present = {_route_target(line) for line in lines[start:end]}
-    return end, [row for row in table[2:] if _route_target(row) not in present]
+    present = {init.route_cells(line)[-1] for line in lines[start:end]}
+    return end, [row for row in table[2:] if init.route_cells(row)[-1] not in present]
 
 
 def _walk(root):
@@ -764,7 +735,7 @@ def _transform_agents(text, plan, routing_table):
 
 def _plan_text_files(plan):
     try:
-        routing_table = _routing_table()
+        routing_table = init.fixed_routing_table()
     except (OSError, UnicodeError, ValueError) as exc:
         plan.conflict(f"无法从 templates/AGENTS.md 读取固定路由表: {exc}")
         return
@@ -849,7 +820,6 @@ def _plan_install(plan):
         if plan._safe_parents(plan.root / rel):
             base.copy(src, rel.as_posix())
     created = {
-        plan.root / "docs/decisions.md": init.LEDGER,
         plan.root / ".scratch/.gitkeep": "",
     }
     # The routing table copied from templates/AGENTS.md points at this file.
@@ -869,9 +839,10 @@ def _plan_install(plan):
         else:
             rel = path.relative_to(plan.root).as_posix()
             base.write_if_missing(rel, content)
-    skill = plan.root / ".agents/skills/interview-me"
-    if plan._safe_parents(skill):
-        base.copytree(HARNESS / ".agents/skills/interview-me", ".agents/skills/interview-me")
+    for source, agent, claude_skill, link_target in init.matt_skill_paths():
+        if plan._safe_parents(plan.root / agent):
+            base.copytree(source, agent)
+        plan.link(plan.root / claude_skill, link_target)
     for conflict in base.conflicts:
         plan.conflict(conflict)
     for kept in base.kept:
@@ -894,9 +865,6 @@ def _plan_install(plan):
     codex_hooks = plan.root / ".codex/hooks"
     if plan._safe_parents(codex_hooks):
         plan.link(codex_hooks, "../.claude/hooks")
-    claude_skill = plan.root / ".claude/skills/interview-me"
-    if plan._safe_parents(claude_skill):
-        plan.link(claude_skill, "../../.agents/skills/interview-me")
 
 
 def _fully_migrated(root):
@@ -913,21 +881,19 @@ def _fully_migrated(root):
         if (not _safe_without_follow(root, target) or target.is_symlink() or not target.is_file()
                 or target.read_bytes() != source.read_bytes()):
             problems.append(rel.as_posix())
-    skill = root / ".agents/skills/interview-me"
-    skill_links = []
-    if _safe_without_follow(root, skill) and skill.is_dir() and not skill.is_symlink():
-        _, _, skill_links, skill_git = _walk(skill)
-    else:
-        skill_git = []
-    if (not _safe_without_follow(root, skill) or skill.is_symlink() or not skill.is_dir()
-            or skill_links or skill_git or not init.same_tree(
-                HARNESS / ".agents/skills/interview-me", skill)):
-        problems.append(".agents/skills/interview-me/")
-    links = (
+    links = [
         (Path("CLAUDE.md"), "AGENTS.md"),
         (Path(".codex/hooks"), "../.claude/hooks"),
-        (Path(".claude/skills/interview-me"), "../../.agents/skills/interview-me"),
-    )
+    ]
+    for source, agent, claude_skill, link_target in init.matt_skill_paths():
+        skill = root / agent
+        if not _safe_without_follow(root, skill) or skill.is_symlink() or not skill.is_dir():
+            problems.append(f"{agent}/")
+        else:
+            _, _, skill_links, skill_git = _walk(skill)
+            if skill_links or skill_git or not init.same_tree(source, skill):
+                problems.append(f"{agent}/")
+        links.append((Path(claude_skill), link_target))
     for rel, target in links:
         path = root / rel
         if rel == Path("CLAUDE.md"):
@@ -957,12 +923,11 @@ def _fully_migrated(root):
         try:
             text = agents.read_text(encoding="utf-8")
             if (not re.search(r"^#{1,6}\s+路由表\s*$", text, re.M)
-                    or _missing_routes(text, _routing_table())[1]):
+                    or _missing_routes(text, init.fixed_routing_table())[1]):
                 problems.append("AGENTS.md 路由表")
         except (OSError, UnicodeError, ValueError):
             problems.append("AGENTS.md")
-    for rel in (Path(init.ARCHITECTURE), Path(init.CORE_JUDGMENTS),
-                Path("docs/decisions.md"), Path(".scratch/.gitkeep")):
+    for rel in (Path(init.ARCHITECTURE), Path(init.CORE_JUDGMENTS), Path(".scratch/.gitkeep")):
         path = root / rel
         if (not _safe_without_follow(root, path) or path.is_symlink()
                 or not path.is_file()):
@@ -1087,6 +1052,8 @@ def main(argv=None):
         except Exception as exc:
             print(f"执行失败: {exc}")
             return 1
+        if ordered:
+            print(init.MATT_SETUP)
 
     if final_codex is not None:
         print("Codex hook trust entries (只打印,不写用户配置):")

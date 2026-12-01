@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,20 +28,27 @@ class InitProjectTest(unittest.TestCase):
             template = (ROOT / "templates" / "architecture.md").read_text(encoding="utf-8")
             self.assertEqual(architecture, template.split("<!-- 空总图到此为止 -->", 1)[0].rstrip() + "\n")
             self.assertIn("| docs/rules/architecture.md |", (t / "AGENTS.md").read_text(encoding="utf-8"))
-            self.assertTrue((t / "docs" / "decisions.md").is_file())
+            self.assertFalse((t / "docs" / "decisions.md").exists())
             self.assertTrue((t / ".scratch" / ".gitkeep").is_file())
             self.assertTrue((t / ".claude" / "hooks" / "stop_guard.py").is_file())
             self.assertTrue((t / ".codex" / "hooks").is_symlink())
             self.assertTrue((t / ".codex" / "hooks" / "session_start.py").is_file())
             for name in ("session_start.py", "stop_guard.py", "stop_evidence.py",
-                         "judgment_twins.py", "dictionary_updates.py", "judgments.py"):
+                         "judgment_twins.py", "doc_sync.py", "judgments.py"):
                 self.assertEqual((t / ".claude" / "hooks" / name).read_bytes(),
                                  (ROOT / ".claude" / "hooks" / name).read_bytes())
                 self.assertEqual((t / ".codex" / "hooks" / name).read_bytes(),
                                  (ROOT / ".claude" / "hooks" / name).read_bytes())
-            self.assertTrue((t / ".agents" / "skills" / "interview-me" / "SKILL.md").is_file())
-            self.assertTrue((t / ".claude" / "skills" / "interview-me").is_symlink())
-            self.assertTrue((t / ".claude" / "skills" / "interview-me" / "SKILL.md").is_file())
+            sources = [path for path in (ROOT / "vendor/matt").iterdir() if path.is_dir()]
+            self.assertEqual(len(sources), 6)
+            agents = t / ".agents/skills"
+            self.assertEqual({p.name for p in agents.iterdir()}, {p.name for p in sources})
+            for source in sources:
+                link = t / ".claude/skills" / source.name
+                self.assertEqual(os.readlink(link), f"../../.agents/skills/{source.name}")
+                installed = agents / source.name
+                self.assertEqual({p.relative_to(installed): p.read_bytes() for p in installed.rglob("*") if p.is_file()},
+                                 {p.relative_to(source): p.read_bytes() for p in source.rglob("*") if p.is_file()})
             for cfg, prefix in ((t / ".claude" / "settings.json", '"$CLAUDE_PROJECT_DIR"/.claude/hooks'),
                                 (t / ".codex" / "hooks.json", ".codex/hooks")):
                 data = json.loads(cfg.read_text())
@@ -50,6 +58,15 @@ class InitProjectTest(unittest.TestCase):
                 self.assertTrue(all(prefix in c for c in cmds), cmds)
             self.assertIn(".scratch/.session", (t / ".gitignore").read_text())
             self.assertIn("/hooks", r.stdout)
+            self.assertIn("在项目里手敲 /setup-matt-pocock-skills,issue tracker 选本地 markdown", r.stdout)
+
+    def test_no_skill_omits_the_copies_links_and_setup_prompt(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = run(d, "--no-skill")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse((Path(d) / ".agents/skills").exists())
+            self.assertFalse((Path(d) / ".claude/skills").exists())
+            self.assertNotIn("/setup-matt-pocock-skills", result.stdout)
 
     def test_rerun_is_idempotent_and_keeps_edited_agents_md(self):
         with tempfile.TemporaryDirectory() as d:
@@ -69,6 +86,21 @@ class InitProjectTest(unittest.TestCase):
             self.assertIn("路由表里要有一行", r.stdout)
             self.assertIn("「改动的影响面」", r.stdout)
             self.assertIn("设计前梳理整体 → docs/rules/architecture.md", r.stdout)
+
+    def test_existing_agents_notice_includes_the_templates_fixed_routes(self):
+        with tempfile.TemporaryDirectory() as d:
+            agents = Path(d) / "AGENTS.md"
+            agents.write_bytes(b"# Owner rules\n")
+            result = run(d)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            template = (ROOT / "templates/AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("docs/rules/harness.md「长期文档」", result.stdout)
+            for row in template.splitlines():
+                if row.startswith("| ") and "docs/rules/" in row:
+                    cells = [part.strip() for part in row.strip("|").split("|")]
+                    self.assertIn(" → ".join(cells), result.stdout)
+            self.assertNotIn("[示例：", result.stdout)
+            self.assertEqual(agents.read_bytes(), b"# Owner rules\n")
 
     def test_conflict_refuses_before_writing_anything(self):
         with tempfile.TemporaryDirectory() as d:
@@ -119,8 +151,73 @@ class InitProjectTest(unittest.TestCase):
             self.assertFalse((Path(d) / "AGENTS.md").exists())
 
 
-if __name__ == "__main__":
-    unittest.main()
+class MattUpdateTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.harness = self.root / "harness"
+        self.vendor = self.harness / "vendor/matt"
+        shutil.copytree(ROOT / "vendor/matt", self.vendor)
+        shutil.copy2(INIT, self.harness / "init.py")
+        (self.harness / "dsh").mkdir()
+        shutil.copy2(ROOT / "dsh/cc_hooks.py", self.harness / "dsh/cc_hooks.py")
+        (self.vendor / "unrelated").write_bytes(b"keep")
+        self.upstream = self.root / "upstream"
+        self.upstream.mkdir()
+        self.env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                    "GIT_CONFIG_COUNT": "1", "PYTHONDONTWRITEBYTECODE": "1",
+                    "GIT_CONFIG_VALUE_0": "https://github.com/mattpocock/skills"}
+
+    def snapshot(self):
+        return {path.relative_to(self.vendor): path.read_bytes() for path in self.vendor.rglob("*") if path.is_file()}
+
+    def update(self, origin):
+        env = dict(self.env, GIT_CONFIG_KEY_0=f"url.{origin.as_uri()}.insteadOf")
+        return subprocess.run([sys.executable, "init.py", "--update-matt"], cwd=self.harness,
+                              env=env, text=True, capture_output=True, timeout=20)
+
+    def test_shallow_update_replaces_only_the_selected_vendor_content_and_source(self):
+        env = {**self.env, "GIT_CONFIG_KEY_0": "user.name", "GIT_CONFIG_VALUE_0": "Test",
+               "GIT_AUTHOR_EMAIL": "test@example.invalid", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", f"core.hooksPath={os.devnull}", *args],
+                                           cwd=self.upstream, env=env, text=True, timeout=10).strip()
+
+        git("init", "-q")
+        for source in self.vendor.iterdir():
+            if source.is_dir():
+                skill = self.upstream / "skills/engineering" / source.name
+                skill.mkdir(parents=True)
+                (skill / "SKILL.md").write_text(f"upstream {source.name}\n", encoding="utf-8")
+        extra = self.upstream / "skills/other-skill"
+        extra.mkdir()
+        (extra / "SKILL.md").write_bytes(b"extra")
+        (self.upstream / "LICENSE").write_bytes(b"new license")
+        git("add", ".")
+        git("commit", "-qm", "new version")
+        expected = git("rev-parse", "HEAD")
+
+        result = self.update(self.upstream)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn(expected, result.stdout)
+        self.assertEqual((self.vendor / "SOURCE").read_text().splitlines(),
+                         ["https://github.com/mattpocock/skills", expected])
+        self.assertEqual((self.vendor / "LICENSE").read_bytes(), b"new license")
+        self.assertEqual((self.vendor / "unrelated").read_bytes(), b"keep")
+        self.assertFalse((self.vendor / "other-skill").exists())
+        for source in self.vendor.iterdir():
+            if source.is_dir():
+                self.assertEqual(sorted(p.name for p in source.iterdir()), ["SKILL.md"])
+                self.assertEqual((source / "SKILL.md").read_text(), f"upstream {source.name}\n")
+
+    def test_failed_clone_keeps_original_vendor_bytes(self):
+        before = self.snapshot()
+        result = self.update(self.root / "missing-upstream")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("更新 matt skill 失败", result.stderr)
+        self.assertEqual(self.snapshot(), before)
 
 
 class CodexTrustHashTest(unittest.TestCase):
@@ -142,4 +239,8 @@ class CodexTrustHashTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0)
             self.assertIn("hooks.state", r.stdout)
             self.assertEqual(r.stdout.count("trusted_hash"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
 

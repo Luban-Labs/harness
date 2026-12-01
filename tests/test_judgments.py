@@ -96,6 +96,32 @@ class JudgmentsCliTest(HookCase):
         res = self.cli("check")
         self.assertEqual((res.returncode, res.stdout), (0, ""))
 
+    def test_checked_commit_round_trips_and_counts_only_toward_the_full_card_limit(self):
+        for stamp in ("abcd123", "`" + "A0" * 20 + "`", "0000000"):
+            with self.subTest(stamp=stamp):
+                section = valid_section() + f"\n- 核对: {stamp}"
+                self.write(TABLE, section + "\n")
+                self.assertEqual(self.cli("check").returncode, 0)
+                self.assertEqual(self.cli("show", "同区").stdout.strip(), section)
+        for stamp in ("", "abc123", "a" * 41, "`abc1234", "abc1234`", "abc123g", "`abc 1234`"):
+            with self.subTest(stamp=stamp):
+                self.write(TABLE, valid_section() + f"\n- 核对: {stamp}\n")
+                result = self.cli("check")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("核对须为 7–40 位十六进制提交号", result.stdout)
+
+        field = "\n- 核对: abc1234"
+        section = valid_section(defn="字" * 120, exc="字" * 70, todo="无")
+        section += "字" * (300 - len(section) - len(field))
+        self.assertEqual(len(section + field), 300)
+        self.write(TABLE, section + field + "\n")
+        self.assertEqual(self.cli("check").returncode, 0)
+        self.write(TABLE, section + field.replace("abc1234", "abc12345") + "\n")
+        result = self.cli("check")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("整节 301 字,超过 300 字", result.stdout)
+        self.assertNotIn("超过 120 字", result.stdout)
+
     def test_check_reports_every_shape_violation(self):
         self.write("docs/judgments/孤儿.md", "没有节指向我。\n")
         cases = [

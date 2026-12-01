@@ -1,19 +1,31 @@
 # 总图
 
-```text
-需求 → 采访与 Task spec → 开工/看板 → 实现与验证 → Stop 检查 → 收件/归档
-                          ↑                │
-                          └── SessionStart ┘
+<!-- 核对: 5817250 -->
 
-项目安装/升级 ──→ 规则、模板、hook ──→ 上述 Task 流程
-Trellis 迁移 ───→ 规则、模板、hook ──→ 上述 Task 流程
-DSH 事件 ──────→ CC hook 桥接 ─────→ 上述看板与检查
+在一页内画项目的块、块之间的关系与业务链,每块一句职责,并链接它的模块文档与 `docs/rules/core-judgments.md` 概念;不写模块内部、字段与流程步骤。设计时先读,块或关系变了才改。
+
+业务链:
+
+```text
+需求 ──/grill-with-docs、/to-spec──→ spec 正文 ──--new-task──→ Task(验收、进展)
+                                                                 │ 认领
+                                                                 ↓
+DSH 事件 ──→ DSH 桥接 ──────────────────────────────────→ 开场看板 / Stop 检查
+                                                                 │ [我] 全勾
+代码改动 ──提交──→ 文档维护 ──待核卡、点名改过文件的文档──→ 收件两问 ──→ 归档
+                    │ 归档够数
+                    └──lint 预检──→ 长期文档(判断表、总图、ADR)
+
+安装与迁移 ──hook、harness.md、matt skill──→ 项目
 ```
+
+职责表:
 
 | 块 | 职责 | 模块文档 | 职责表概念 |
 | --- | --- | --- | --- |
-| 采访与 Task | 澄清需求、生成 spec、认领与收件 | `.agents/skills/interview-me/SKILL.md`, `docs/rules/harness.md` | `docs/rules/core-judgments.md`「Task 目录」「类型」「认领」「待结案」「spec 的节」 |
-| 开场看板 | 从项目与会话状态生成提示、概念清单与按需查入口 | `docs/rules/harness.md` | `docs/rules/core-judgments.md`「主工作树」「核心判断表条目」「本会话记录」 |
-| Stop 检查 | 检查 Task、同类判断、职责表更新与判断表形状 | `docs/rules/harness.md` | `docs/rules/core-judgments.md`「本回合」「本回合编辑」「工作树代码范围」「项目代码目录」「代码里某个名字的定义」「判断表形状」 |
-| 安装与迁移 | 安装或迁移规则、模板、hook 与路由 | `docs/rules/harness.md` | `docs/rules/core-judgments.md`「hook 已登记」「Scope」 |
-| DSH 桥接 | 按宿主事件运行受信任的 CC hook | `dsh/research_evidence.md` | `docs/rules/core-judgments.md`「CC 项目信任」「DSH 日志位置」 |
+| 前半段 skill | 采访、写 spec、切票、术语与 ADR,原样来自 mattpocock/skills | 无,入口 `.agents/skills/to-spec/SKILL.md` | 无 |
+| Task 与看板 | 读 Task、补齐 spec 的 harness 部分、生成开场看板 | 无,入口 `.claude/hooks/session_start.py:main` | 「Task 目录」「Scope」「认领」「主工作树」「Git 工作树回链」「spec 的节」「待结案」 |
+| Stop 检查 | 按本会话证据提醒结案、接着做、补进展、spec 格式与同类判断 | 无,入口 `.claude/hooks/stop_guard.py:main` | 「本会话记录」「本回合」「本回合编辑」「项目代码目录」「工作树代码范围」 |
+| 文档维护 | 收件时点名待核文档,lint 预检与触发,判断表按需查与形状检查 | 无,入口 `.claude/hooks/doc_sync.py:main`、`.claude/hooks/judgments.py:cli` | 「文档待核」「核心判断表条目」「判断表形状」 |
+| 安装与迁移 | 把 hook、规则、模板与 matt skill 装进项目,迁移 Trellis 项目 | 无,入口 `init.py:main`、`migrate_trellis.py:main` | 「hook 已登记」 |
+| DSH 桥接 | 按 DSH 宿主事件运行受信任的 CC hook | `dsh/research_evidence.md`(外部协议证据) | 「CC 项目信任」 |

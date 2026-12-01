@@ -130,7 +130,10 @@ class StopProactiveTest(HookCase):
         )
         self.assert_reminder(
             self.output(session=self.SESSION),
-            "[harness] Task active 的 [我] 验收项已全部勾上:现在做收件三问;归档前过一遍没勾的 [你]:已做的勾上、不用的删掉、在等事件的改成 [等];再改 Status: done 并归档,剩下的项看板会继续列出。",
+            "[harness] Task active 的 [我] 验收项已全部勾上:现在做收件两问。"
+            "逐条答下方点名的文档节「还对(卡片把核对改成当前提交号) / 已改 / 该删」;"
+            "过 ADR 三条门槛的决定写进 docs/adr/，推翻的旧 ADR 删掉，收口了各自为政就补守卫测试。"
+            "归档前过一遍没勾的 [你]:已做的勾上、不用的删掉、在等事件的改成 [等];再改 Status: done 并归档,剩下的项看板会继续列出。",
         )
         self.assertEqual(self.output(session="different-session"), "")
         self.assertEqual(self.output(session=self.SESSION[:7]), "")
@@ -145,7 +148,7 @@ class StopProactiveTest(HookCase):
         )
         message = (
             "[harness] Task active 的 next 是你自己的事(finish implementation):接着做,"
-            "做完勾上对应的验收项;[我] 项全勾就直接收件三问、改 done、归档,不要把核验或关闭写成「你:」。"
+            "做完勾上对应的验收项;[我] 项全勾就直接收件两问、改 done、归档,不要把核验或关闭写成「你:」。"
             "做不了就先追加一行进展,把 next 改成「你: <owner 要做的具体动作>」或"
             "「等: <在等什么>(回看: <几点、由谁、怎么看>)」再停;owner 让停或本轮在问别的事时写「等: owner 下一步安排(回看: owner 下次开口)」。"
         )

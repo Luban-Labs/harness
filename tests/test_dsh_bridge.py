@@ -85,7 +85,7 @@ class BridgeTest(unittest.TestCase):
         hooks = self.project / ".claude/hooks"
         hooks.mkdir(parents=True)
         for name in ("session_start.py", "stop_guard.py", "stop_evidence.py",
-                     "judgment_twins.py", "dictionary_updates.py", "judgments.py"):
+                     "judgment_twins.py", "doc_sync.py", "judgments.py"):
             shutil.copyfile(REPO / ".claude/hooks" / name, hooks / name)
         (self.project / ".scratch").mkdir()
         self.save(self.project / ".claude/settings.json", {"hooks": {

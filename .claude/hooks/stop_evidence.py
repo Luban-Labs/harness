@@ -349,12 +349,17 @@ def locate(value, roots):
     return None
 
 
+def git_root(cwd, deadline):
+    """Return the top of the code worktree containing cwd, if Git recognizes it."""
+    top = (git(cwd, deadline, "rev-parse", "--show-toplevel") or "").strip()
+    return Path(top).resolve() if top else None
+
+
 def worktree_roots(cwd, deadline):
     """The current repository's worktrees, deepest first so nested worktrees own their files."""
-    top = (git(cwd, deadline, "rev-parse", "--show-toplevel") or "").strip()
-    if not top:
+    top = git_root(cwd, deadline)
+    if top is None:
         return []
-    top = Path(top).resolve()
     listing = git(top, deadline, "worktree", "list", "--porcelain") or ""
     roots = {top} | {Path(line[len("worktree "):]).resolve()
                      for line in listing.splitlines() if line.startswith("worktree ")}

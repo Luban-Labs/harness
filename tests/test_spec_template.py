@@ -2,28 +2,19 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 
-from hook_support import HookCase, REPO, SESSION_START
+from hook_support import HookCase, SESSION_START
 
 
 SESSION = "cb260c48-3465-481c-9e57-cea155732e77"
-TEMPLATE = REPO / ".agents/skills/interview-me/templates/spec.md"
 PROGRESS = "- 10-22 09:00 done: 已完成 | next: 你: 确认"
 NOT_DOING = "- 已填(出处:owner「已填」)"
 
 
 class SpecTemplateTest(HookCase):
-    def template(self, content=None):
-        path = self.root / ".agents/skills/interview-me/templates/spec.md"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(TEMPLATE.read_text(encoding="utf-8") if content is None else content,
-                        encoding="utf-8")
-        return path
-
     def command(self, *args, cwd=None):
         return subprocess.run(
             [sys.executable, str(SESSION_START), *args], cwd=cwd or self.root,
@@ -31,21 +22,27 @@ class SpecTemplateTest(HookCase):
             env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
         )
 
-    def create(self, name="task", kind="功能"):
-        self.template()
-        result = self.command("--new-task", name, "--kind", kind)
+    def create(self, name="task", kind=None):
+        args = ["--new-task", name]
+        if kind is not None:
+            args.extend(["--kind", kind])
+        result = self.command(*args)
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         spec = self.root / ".scratch" / name / "spec.md"
         self.assertTrue(result.stdout.startswith(str(spec.resolve())), result.stdout)
-        self.assertIn("按模板逐节填写;必填节没内容写「无」", result.stdout)
+        self.assertIn("已备齐 harness 骨架", result.stdout)
         return spec
 
-    def ready_spec(self, kind="功能", session=SESSION):
+    def ready_spec(self, kind=None, session=SESSION):
         spec = self.create(kind=kind)
-        text = spec.read_text(encoding="utf-8")
-        text = re.sub(r"<[^<>]+>", "已填", text)
-        text = text.replace("## 不做\n\n- 已填(出处:已填)", "## 不做\n\n" + NOT_DOING)
-        text = text.replace("Status: ready-for-agent", "Status: in-progress\n会话: " + session)
+        text = re.sub(r"<[^<>]+>", "已填", spec.read_text(encoding="utf-8"))
+        header = "Status: in-progress"
+        if session:
+            header += "\n会话: " + session
+        if kind:
+            header += "\n类型: " + kind
+        text = text.replace("Status: ready-for-agent", header)
+        text = text.replace("## 验收", "## 不做\n\n" + NOT_DOING + "\n\n## 验收")
         text = text.replace("## 进展\n", "## 进展\n" + PROGRESS + "\n")
         spec.write_text(text, encoding="utf-8")
         return spec
@@ -59,50 +56,28 @@ class SpecTemplateTest(HookCase):
         value = json.loads(output)
         return value.get("reason", value.get("hookSpecificOutput", {}).get("additionalContext"))
 
-    def test_generates_both_kinds_and_board_reads_ready_specs(self):
-        for kind, present, absent, neighbours in (
-            ("功能", ("解法", "影响面", "实现决策", "测试决策", "未知", "用户故事"), (),
-             ["不做", "影响面", "实现决策"]),
-            ("记录", ("影响面",), ("解法", "实现决策", "测试决策", "未知", "用户故事"),
-             ["不做", "影响面", "验收"]),
-        ):
+    def test_generates_the_same_skeleton_with_or_without_legacy_kind(self):
+        for name, kind in (("bare", None), ("legacy", "其它")):
             with self.subTest(kind=kind):
-                spec = self.create(kind, kind)
+                spec = self.create(name, kind)
                 text = spec.read_text(encoding="utf-8")
-                self.assertTrue(text.startswith(f"Status: ready-for-agent\n类型: {kind}\n"))
-                self.assertIn(f"# {kind}\n", text)
-                self.assertNotIn("<!-- 记录可省 -->", text)
-                self.assertNotIn("\n\n\n", text)
-                self.assertIn("<一句话>", text)
-                self.assertIn("- [ ] [等] <", text)
-                for title in present:
-                    self.assertIn(f"## {title}\n", text)
-                for title in absent:
-                    self.assertNotIn(f"## {title}\n", text)
-                titles = re.findall(r"^## (.+)$", text, flags=re.M)
-                start = titles.index("不做")
-                self.assertEqual(titles[start:start + 3], neighbours)
-        board = self.command("--board")
-        self.assertIn("待开工 Task: 功能, 记录;", board.stdout)
-        from importlib.util import module_from_spec, spec_from_file_location
-        module_spec = spec_from_file_location("session_start_for_test", SESSION_START)
-        module = module_from_spec(module_spec)
-        module_spec.loader.exec_module(module)
-        for kind in ("功能", "记录"):
-            task = module.read_task(self.root / ".scratch" / kind / "spec.md", self.root)
-            self.assertEqual((task["status"], task["checks"]), ("ready-for-agent", []))
+                self.assertTrue(text.startswith("Status: ready-for-agent\n建单: <命中哪条>\n"))
+                self.assertIn(f"# {name}\n", text)
+                self.assertIn("目标: <一句话>", text)
+                self.assertNotIn("类型:", text)
+                self.assertEqual(re.findall(r"^## (.+)$", text, flags=re.M), ["验收", "进展"])
+        self.assertIn("待开工 Task: bare, legacy;", self.command("--board").stdout)
 
-    def test_rejects_invalid_names_kinds_shapes_and_existing_directory(self):
-        self.template()
+    def test_rejects_invalid_names_and_arguments_and_refuses_symlinked_specs(self):
         for name in ("", "a/b", "a\\b", "a\nb", "a\rb", ".hidden", "archive"):
             with self.subTest(name=name):
-                result = self.command("--new-task", name, "--kind", "功能")
+                result = self.command("--new-task", name)
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(len(result.stderr.splitlines()), 1)
                 self.assertNotIn("Traceback", result.stderr)
-        for args in (("--new-task", "x", "--kind", "其它"),
-                     ("--new-task", "x"), ("--kind", "功能"),
+        for args in (("--new-task", "x", "--unknown", "value"),
+                     ("--new-task",), ("--kind", "功能"),
                      ("--new-task", "x", "--kind", "功能", "--cwd")):
             with self.subTest(args=args):
                 result = self.command(*args)
@@ -111,25 +86,74 @@ class SpecTemplateTest(HookCase):
                 self.assertEqual(len(result.stderr.splitlines()), 1)
         folder = self.root / ".scratch" / "taken"
         folder.mkdir()
-        result = self.command("--new-task", "taken", "--kind", "功能")
+        target = self.root / "existing.md"
+        target.write_text("original", encoding="utf-8")
+        (folder / "spec.md").symlink_to(target)
+        result = self.command("--new-task", "taken")
         self.assertEqual(result.returncode, 1)
-        self.assertFalse((folder / "spec.md").exists())
+        self.assertEqual(target.read_text(encoding="utf-8"), "original")
 
-    def test_rejects_missing_or_unfenced_template_without_creating_directory(self):
-        for content in (None, "# No Markdown code block\n", "```md\nStatus: ready-for-agent\n"):
-            with self.subTest(content=content):
-                path = self.root / ".agents/skills/interview-me/templates/spec.md"
-                if content is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    self.template(content)
-                result = self.command("--new-task", "missing", "--kind", "记录")
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(result.stdout, "")
-                self.assertFalse((self.root / ".scratch" / "missing").exists())
+    def test_supplements_existing_matt_spec_byte_for_byte_and_is_idempotent(self):
+        folder = self.root / ".scratch/matt"
+        (folder / "issues").mkdir(parents=True)
+        ticket = folder / "issues/01.md"
+        ticket.write_bytes(b"original ticket")
+        spec = folder / "spec.md"
+        original = ("# Matt spec\r\n\r\n## Problem Statement\r\n\r\n"
+                    "正文保留尾部空格  \r\n\r\n## Solution\r\n"
+                    "```md\r\n## 验收\r\n## 进展\r\n```\r\n"
+                    "final line without terminator").encode()
+        spec.write_bytes(original)
+        result = self.command("--new-task", "matt", "--cwd", str(self.root))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        expected = (b"Status: ready-for-agent\r\n" + "建单:\r\n\r\n".encode()
+                    + original + "\r\n\r\n## 验收\r\n\r\n## 进展\r\n".encode())
+        self.assertEqual(spec.read_bytes(), expected)
+        self.assertEqual(ticket.read_bytes(), b"original ticket")
+        self.assertIn("待开工 Task: matt;", self.command("--board").stdout)
+        mtime = spec.stat().st_mtime_ns
+        result = self.command("--new-task", "matt", "--kind", "任意")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((spec.read_bytes(), spec.stat().st_mtime_ns), (expected, mtime))
+        base = 1_900_000_000_000_000_000
+        self.set_mtime(spec, base + 300)
+        log = self.transcript(*self.claude_call("Edit", {"file_path": str(spec)}, base + 200, base + 400))
+        self.assertEqual(self.message(transcript_path=str(log)), "")
+
+    def test_supplement_preserves_status_header_and_existing_section(self):
+        folder = self.root / ".scratch/existing"
+        folder.mkdir()
+        spec = folder / "spec.md"
+        original = ("Status：in-progress\nScope: src\n类型: 原有类型\n"
+                    "建单：原有出处\n会话: " + SESSION + "\n\n"
+                    "# Matt spec\n\n## User Stories\n- 原样保留\n\n"
+                    "## 验收标准\n- [ ] [我] verify\n")
+        spec.write_text(original, encoding="utf-8")
+        result = self.command("--new-task", "existing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(spec.read_text(encoding="utf-8"), original + "\n## 进展\n")
+
+    def test_new_task_rejects_an_existing_unsupported_status_without_rewriting(self):
+        folder = self.root / ".scratch/matt"
+        folder.mkdir()
+        spec = folder / "spec.md"
+        for status in ("Status: needs-triage", "Status：draft", "Status:"):
+            with self.subTest(status=status):
+                original = f"{status}\r\n\r\n# Matt spec\r\n\r\n正文  ".encode()
+                spec.write_bytes(original)
+                before = spec.stat()
+                result = self.command("--new-task", "matt")
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                for option in ("Status", "ready-for-agent", "in-progress", "done"):
+                    self.assertIn(option, result.stderr)
+                self.assertEqual(spec.read_bytes(), original)
+                self.assertEqual((spec.stat().st_ino, spec.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_creates_spec_in_existing_task_directory_with_issues(self):
+        (self.root / ".scratch/issues-only/issues").mkdir(parents=True)
+        self.assertTrue(self.create("issues-only").is_file())
 
     def test_cwd_uses_main_worktree_and_board_skips_placeholder_owner_check(self):
-        self.template()
         linked = self.root / "linked"
         (linked / ".scratch").mkdir(parents=True)
         gitdir = self.root / ".git/worktrees/linked"
@@ -148,58 +172,34 @@ class SpecTemplateTest(HookCase):
         spec.write_text(text, encoding="utf-8")
         output = self.run_session({"cwd": str(linked), "session_id": SESSION})
         context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
-        self.assertIn(f"[harness] 本会话 ID: {SESSION};开工或接手 Task 时写进它 spec 头部「会话:」行;建 Task 用 python3 .claude/hooks/session_start.py --new-task <名> --kind 功能|记录", context)
+        self.assertIn(f"[harness] 本会话 ID: {SESSION};开工或接手 Task 时写进它 spec 头部「会话:」行;建 Task 用 python3 .claude/hooks/session_start.py --new-task <名>", context)
         self.assertNotIn("等你的事", context)
 
-    def test_seventh_rule_collects_each_template_problem(self):
+    def test_seventh_rule_collects_each_remaining_format_problem(self):
         changes = (
-            ("missing", lambda text: text.replace("## 解法\n\n已填\n\n", ""), "缺必填节: 解法"),
-            ("extra", lambda text: text + "\n## 额外\n已填\n", "骨架以外的节: 额外"),
-            ("placeholder", lambda text: text.replace("## 问题\n\n已填", "## 问题\n\n<用户视角下用户面对的问题;bug 写现象与复现>"), "还留着骨架占位行"),
-            ("length", lambda text: text.replace(PROGRESS, PROGRESS + "长" * 180), "进展最后一行超过 200 字"),
-            ("count", lambda text: text + "\n".join([PROGRESS] * 30) + "\n", "进展超过 30 行"),
-            ("scope", lambda text: text.replace("会话: " + SESSION, "会话: " + SESSION + "\nScope: .scratch/task"), "Scope 落在 .scratch 内"),
-            ("goal", lambda text: re.sub(r"^目标:.*$", "", text, flags=re.M), "缺必填节: 目标"),
-            ("source", lambda text: text.replace(NOT_DOING, "- 不改 section_identity"),
+            (lambda text: text.replace("目标: 已填", "目标: <一句话>"), "还留着骨架占位行"),
+            (lambda text: text.replace(PROGRESS, PROGRESS + "长" * 180), "进展最后一行超过 200 字"),
+            (lambda text: text + "\n".join([PROGRESS] * 30) + "\n", "进展超过 30 行"),
+            (lambda text: text.replace("会话: " + SESSION, "会话: " + SESSION + "\nScope: .scratch/task"), "Scope 落在 .scratch 内"),
+            (lambda text: text.replace(NOT_DOING, "- 不改 section_identity"),
              "「不做」有 1 项没写出处(owner 原话、已验证的失败或文档位置):「不改 section_identity」"),
         )
-        for label, change, expected in changes:
-            with self.subTest(label=label):
+        for change, expected in changes:
+            with self.subTest(expected=expected):
                 self.reset_root()
                 spec = self.ready_spec()
                 spec.write_text(change(spec.read_text(encoding="utf-8")), encoding="utf-8")
                 self.assertIn(expected, self.message())
 
-    def test_record_and_missing_type_require_only_record_sections(self):
-        for kind in ("记录", ""):
-            with self.subTest(kind=kind):
-                self.reset_root()
-                spec = self.ready_spec(kind="记录")
-                text = spec.read_text(encoding="utf-8")
-                if not kind:
-                    text = text.replace("类型: 记录\n", "")
-                spec.write_text(text, encoding="utf-8")
-                self.assertEqual(self.message(), "")
-                spec.write_text(text.replace("## 问题\n\n已填\n\n", ""), encoding="utf-8")
-                self.assertIn("缺必填节: 问题", self.message())
-
-    def test_impact_section_required_for_both_kinds(self):
-        placeholder = next(line for line in TEMPLATE.read_text(encoding="utf-8").splitlines()
-                           if line.startswith("- <被改的事实>"))
-        for kind in ("功能", "记录"):
-            with self.subTest(kind=kind):
-                self.reset_root()
-                spec = self.ready_spec(kind=kind)
-                text = spec.read_text(encoding="utf-8")
-                self.assertEqual(self.message(), "")
-                section = re.search(r"## 影响面\n\n.*?\n\n(?=## )", text, flags=re.S).group(0)
-                spec.write_text(text.replace(section, ""), encoding="utf-8")
-                self.assertIn("缺必填节: 影响面", self.message())
-                spec.write_text(text.replace(section, "## 影响面\n\n" + placeholder + "\n\n"),
-                                encoding="utf-8")
-                self.assertIn("还留着骨架占位行", self.message())
-                spec.write_text(text.replace(section, "## 影响面\n\n无\n\n"), encoding="utf-8")
-                self.assertEqual(self.message(), "")
+    def test_only_harness_sections_are_required_and_arbitrary_sections_are_accepted(self):
+        spec = self.ready_spec()
+        text = spec.read_text(encoding="utf-8")
+        text = re.sub(r"目标: 已填\n\n## 不做\n\n.*?\n\n", "", text, flags=re.S)
+        spec.write_text(text, encoding="utf-8")
+        self.assertEqual(re.findall(r"^## (.+)$", text, flags=re.M), ["验收", "进展"])
+        self.assertEqual(self.message(), "")
+        spec.write_text(text + "\n## User Stories\n\n- I can choose.\n", encoding="utf-8")
+        self.assertEqual(self.message(), "")
 
     def test_priority_one_to_six_omits_seventh_rule(self):
         variants = (
@@ -215,7 +215,7 @@ class SpecTemplateTest(HookCase):
                 self.reset_root()
                 spec = self.ready_spec()
                 text = spec.read_text(encoding="utf-8")
-                text = mutate(text.replace("## 解法\n\n已填\n\n", ""))
+                text = mutate(text.replace(NOT_DOING, "- 不改 a"))
                 spec.write_text(text, encoding="utf-8")
                 message = self.message()
                 self.assertTrue(message)
@@ -224,12 +224,12 @@ class SpecTemplateTest(HookCase):
     def test_unclaimed_written_spec_and_foreign_claim_boundaries(self):
         spec = self.ready_spec(session="")
         text = spec.read_text(encoding="utf-8").replace("会话: \n", "")
-        spec.write_text(text.replace("## 解法\n\n已填\n\n", ""), encoding="utf-8")
+        spec.write_text(text.replace("## 验收", "## User Stories"), encoding="utf-8")
         base = 1_900_000_000_000_000_000
         self.set_mtime(spec, base + 300)
         transcript = self.transcript(*self.claude_call(
             "Edit", {"file_path": str(spec)}, base + 200, base + 400))
-        self.assertIn("缺必填节: 解法", self.message(transcript_path=str(transcript)))
+        self.assertIn("缺必填节: 验收", self.message(transcript_path=str(transcript)))
         self.assertEqual(self.message(), "")
         other_transcript = self.transcript(*self.claude_call(
             "Edit", {"file_path": str(spec)}, base + 200, base + 400),
@@ -240,32 +240,12 @@ class SpecTemplateTest(HookCase):
             "Status: in-progress", "Status: in-progress\n会话: other-session"), encoding="utf-8")
         self.assertEqual(self.message(transcript_path=str(transcript)), "")
 
-    def test_missing_template_checks_only_progress_and_scope(self):
-        spec = self.ready_spec()
-        self.root.joinpath(".agents/skills/interview-me/templates/spec.md").unlink()
-        text = spec.read_text(encoding="utf-8")
-        text = text.replace("## 解法\n\n已填\n\n", "") + "\n## 额外\n"
-        spec.write_text(text, encoding="utf-8")
-        self.assertEqual(self.message(), "")
-        spec.write_text(text.replace(PROGRESS, PROGRESS + "长" * 180).replace(
-            "会话: " + SESSION, "会话: " + SESSION + "\nScope: .scratch/task"),
-            encoding="utf-8")
-        message = self.message()
-        self.assertIn("进展最后一行超过 200 字", message)
-        self.assertIn("Scope 落在 .scratch 内", message)
-        self.assertNotIn("缺必填节", message)
-        self.assertNotIn("骨架以外", message)
-        spec.write_text(text.replace(PROGRESS, "\n".join([PROGRESS] * 31)), encoding="utf-8")
-        self.assertIn("进展超过 30 行", self.message())
-
     def test_multiple_problems_in_one_reminder_and_progress_boundaries(self):
         spec = self.ready_spec()
-        text = spec.read_text(encoding="utf-8").replace("## 解法\n\n已填\n\n", "")
-        text += "\n## 额外\n"
-        spec.write_text(text, encoding="utf-8")
-        message = self.message()
-        self.assertIn("缺必填节: 解法;骨架以外的节: 额外", message)
-        text = text.replace("## 额外\n", "## 解法\n")
+        text = spec.read_text(encoding="utf-8")
+        malformed = text.replace("目标: 已填", "目标: <一句话>").replace(NOT_DOING, "- 不改 a")
+        spec.write_text(malformed, encoding="utf-8")
+        self.assertIn("还留着骨架占位行;「不做」有 1 项没写出处", self.message())
         length = len(PROGRESS)
         spec.write_text(text.replace(PROGRESS, PROGRESS + "字" * (200 - length)), encoding="utf-8")
         self.assertEqual(self.message(), "")
@@ -275,7 +255,7 @@ class SpecTemplateTest(HookCase):
     def test_codex_shape_combines_multiple_tasks_and_active_stop_is_silent(self):
         first = self.ready_spec()
         second = self.create("second")
-        text = first.read_text(encoding="utf-8").replace("## 解法\n\n已填\n\n", "")
+        text = first.read_text(encoding="utf-8").replace(NOT_DOING, "- 不改 a")
         first.write_text(text, encoding="utf-8")
         second.write_text(text.replace("# task", "# second"), encoding="utf-8")
         payload = {"cwd": str(self.root), "session_id": SESSION, "turn_id": "t1",
@@ -286,24 +266,17 @@ class SpecTemplateTest(HookCase):
         self.assertIn("Task second 的 spec 不合模板", output["reason"])
         self.assertEqual(self.run_stop({**payload, "stop_hook_active": True}), "")
 
-    def test_unclaimed_spec_without_type_is_not_checked_even_if_edited(self):
+    def test_unclaimed_spec_without_either_header_is_not_checked_even_if_edited(self):
         spec = self.ready_spec(session="")
-        text = spec.read_text(encoding="utf-8").replace("会话: \n", "").replace("类型: 功能\n", "")
-        spec.write_text(text.replace("## 解法\n\n已填\n\n", "") + "\n## 额外\n", encoding="utf-8")
+        text = spec.read_text(encoding="utf-8").replace("建单: 已填\n", "")
+        spec.write_text(text.replace("## 验收", "## User Stories") + "\n## 额外\n", encoding="utf-8")
         base = 1_900_000_000_000_000_000
         self.set_mtime(spec, base + 300)
         transcript = self.transcript(*self.claude_call(
             "Edit", {"file_path": str(spec)}, base + 200, base + 400))
         self.assertEqual(self.message(transcript_path=str(transcript)), "")
 
-    def test_fullwidth_type_header_selects_record_sections(self):
-        spec = self.ready_spec(kind="记录")
-        text = spec.read_text(encoding="utf-8").replace("类型: 记录", "类型：记录")
-        spec.write_text(text, encoding="utf-8")
-        self.assertEqual(self.message(), "")
-
     def test_new_task_refuses_symlinked_scratch(self):
-        self.template()
         scratch = self.root / ".scratch"
         target = self.root / "elsewhere"
         target.mkdir()
@@ -329,7 +302,7 @@ class SpecTemplateTest(HookCase):
         second = self.create("second")
         for spec in (first, second):
             text = re.sub(r"<[^<>]+>", "已填", spec.read_text(encoding="utf-8"))
-            spec.write_text(text.replace("## 解法\n\n已填\n\n", ""), encoding="utf-8")
+            spec.write_text(text.replace("## 验收", "## User Stories"), encoding="utf-8")
         base = 1_900_000_000_000_000_000
         self.set_mtime(first, base + 300)
         self.set_mtime(second, base + 300)
@@ -342,26 +315,26 @@ class SpecTemplateTest(HookCase):
         self.assertIn("Task second 的 spec 不合模板", message)
         self.assertNotIn("Task first", message)
 
-    def test_spaced_type_header_is_read_the_same_by_parser_and_stop(self):
+    def test_read_task_still_returns_the_legacy_kind(self):
         spec = self.ready_spec(kind="功能")
-        text = spec.read_text(encoding="utf-8").replace("类型: 功能", "类型 : 功能")
-        spec.write_text(text.replace("## 解法\n\n已填\n\n", ""), encoding="utf-8")
+        text = spec.read_text(encoding="utf-8").replace("类型: 功能", "类型 ： 功能")
+        spec.write_text(text.replace("建单: 已填\n", ""), encoding="utf-8")
         from importlib.util import module_from_spec, spec_from_file_location
         module_spec = spec_from_file_location("session_start_for_kind", SESSION_START)
         module = module_from_spec(module_spec)
         module_spec.loader.exec_module(module)
         self.assertEqual(module.read_task(spec, self.root)["kind"], "功能")
-        self.assertIn("缺必填节: 解法", self.message())
+        self.assertEqual(self.message(), "")
 
     def test_unclaimed_spec_with_spaced_type_header_is_checked_when_edited(self):
-        spec = self.ready_spec(session="")
-        text = spec.read_text(encoding="utf-8").replace("会话: \n", "").replace("类型: 功能", "类型 : 功能")
-        spec.write_text(text.replace("## 解法\n\n已填\n\n", ""), encoding="utf-8")
+        spec = self.ready_spec(kind="功能", session="")
+        text = spec.read_text(encoding="utf-8").replace("建单: 已填\n", "").replace("类型: 功能", "类型 : 功能")
+        spec.write_text(text.replace("## 验收", "## User Stories"), encoding="utf-8")
         base = 1_900_000_000_000_000_000
         self.set_mtime(spec, base + 300)
         transcript = self.transcript(*self.claude_call(
             "Edit", {"file_path": str(spec)}, base + 200, base + 400))
-        self.assertIn("缺必填节: 解法", self.message(transcript_path=str(transcript)))
+        self.assertIn("缺必填节: 验收", self.message(transcript_path=str(transcript)))
 
     def test_not_doing_items_need_a_loosely_read_source(self):
         sourced = (
@@ -400,18 +373,15 @@ class SpecTemplateTest(HookCase):
                 spec = self.ready_spec()
                 spec.write_text(spec.read_text(encoding="utf-8").replace(NOT_DOING, item), encoding="utf-8")
                 self.assertIn(expected, self.message())
-        self.root.joinpath(".agents/skills/interview-me/templates/spec.md").unlink()
-        self.assertEqual(self.message(), "")
-
     def test_a_huge_unsourced_item_is_checked_fast_and_keeps_other_problems(self):
         import time
         spec = self.ready_spec()
         text = spec.read_text(encoding="utf-8").replace(NOT_DOING, "- 不改 " + "a" * 64000)
-        spec.write_text(text.replace("## 解法\n\n已填\n\n", ""), encoding="utf-8")
+        spec.write_text(text.replace("目标: 已填", "目标: <一句话>"), encoding="utf-8")
         started = time.monotonic()
         message = self.message()
         self.assertLess(time.monotonic() - started, 5)
-        self.assertIn("缺必填节: 解法", message)
+        self.assertIn("还留着骨架占位行", message)
         self.assertIn("「不做」有 1 项没写出处", message)
 
     def test_echoed_items_escape_control_characters(self):
@@ -421,26 +391,3 @@ class SpecTemplateTest(HookCase):
         message = self.message()
         self.assertIn("「不改 \\x1b[31m红\\x1b[0m」", message)
         self.assertNotIn("\x1b", message)
-
-    def test_four_impact_lines_are_placeholders_in_both_kinds(self):
-        lines = [item for item in TEMPLATE.read_text(encoding="utf-8").splitlines()
-                 if item.startswith(("- 整体:", "- 重排:", "- <被改的事实>", "- 复用:"))]
-        self.assertEqual(len(lines), 4)
-        self.assertTrue(lines[0].startswith("- 整体:"))
-        self.assertTrue(lines[1].startswith("- 重排:"))
-        self.assertTrue(lines[2].startswith("- <被改的事实>"))
-        self.assertTrue(lines[3].startswith("- 复用:"))
-        for kind in ("功能", "记录"):
-            with self.subTest(kind=kind):
-                self.reset_root()
-                created = self.create(kind, kind).read_text(encoding="utf-8")
-                for line in lines:
-                    self.assertIn(line, created)
-                spec = self.ready_spec(kind=kind)
-                text = spec.read_text(encoding="utf-8")
-                self.assertEqual(self.message(), "")
-                section = re.search(r"## 影响面\n\n.*?\n\n(?=## )", text, flags=re.S).group(0)
-                for line in lines:
-                    spec.write_text(text.replace(section, section.rstrip("\n") + "\n" + line + "\n\n"),
-                                    encoding="utf-8")
-                    self.assertIn("还留着骨架占位行", self.message())
