@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from unittest import mock
 
 from hook_support import HookCase, REPO
@@ -702,3 +703,402 @@ class DocSyncTest(HookCase):
                 self.assertNotIn("expired", result)
         finally:
             sys.path.remove(str(HOOKS))
+
+    def test_lint_trend_tracks_bytes_cards_and_bloat(self):
+        self.write("AGENTS.md", "# Rules\n")
+        self.write(TABLE, card("第一卡"))
+        self.write("docs/guide.md", "# Guide\n基础说明\n")
+        self.commit("initial docs")
+
+        before_lint = self.lint()
+        self.assertEqual((before_lint.returncode, before_lint.stderr), (0, ""))
+        trend = before_lint.stdout.split("较上次 lint", 1)[1].split("\ndocs 外的大 Markdown", 1)[0]
+        total0 = sum((self.root / p).stat().st_size for p in ("AGENTS.md", TABLE, "docs/guide.md"))
+        self.assertIn(f"总字节: {total0}（尚无 docs(lint): 提交，按已提交内容计）", trend)
+        self.assertIn("判断表卡片: 1", trend)
+        self.assertNotIn("膨胀", trend)
+
+        self.write("docs/guide.md", "# Guide\n精简后\n")
+        lint_commit = self.commit("docs(lint): initial cleanup")
+        base_bytes = sum((self.root / p).stat().st_size for p in ("AGENTS.md", TABLE, "docs/guide.md"))
+
+        # Mentioning docs(lint): only in commit body must not reset the baseline.
+        self.write("docs/guide.md", "# Guide\n精简后\n新增一大段赘述" + "字" * 50 + "\n")
+        self.commit("feat: grow docs\n\ndocs(lint): body mention only")
+        grown_bytes = sum((self.root / p).stat().st_size for p in ("AGENTS.md", TABLE, "docs/guide.md"))
+        bloated = self.lint()
+        self.assertEqual((bloated.returncode, bloated.stderr), (0, ""))
+        trend = bloated.stdout.split("较上次 lint", 1)[1].split("\ndocs 外的大 Markdown", 1)[0]
+        self.assertIn(
+            f"总字节: {base_bytes} → {grown_bytes}（+{grown_bytes - base_bytes}，相对 {lint_commit[:7]}，按已提交内容计）",
+            trend,
+        )
+        self.assertIn("判断表卡片: 1 → 1（+0）", trend)
+        self.assertIn("膨胀", trend)
+
+        # Adding a card alongside byte growth is not flagged as bloat.
+        self.write(TABLE, card("第一卡") + card("第二卡"))
+        self.commit("add second card")
+        with_card = self.lint()
+        trend = with_card.stdout.split("较上次 lint", 1)[1].split("\ndocs 外的大 Markdown", 1)[0]
+        self.assertIn("判断表卡片: 1 → 2（+1）", trend)
+        self.assertNotIn("膨胀", trend)
+
+        # Shrinking bytes with unchanged card count is not flagged as bloat.
+        self.write(TABLE, card("第一卡"))
+        self.write("docs/guide.md", "# G\n")
+        self.commit("trim docs")
+        trimmed = self.lint()
+        trend = trimmed.stdout.split("较上次 lint", 1)[1].split("\ndocs 外的大 Markdown", 1)[0]
+        self.assertIn("判断表卡片: 1 → 1（+0）", trend)
+        self.assertNotIn("膨胀", trend)
+
+    def test_card_newer_edit_beats_valid_explicit_check(self):
+        self.write("src/decision.py", "def decide(): return 1\n")
+        parent = self.commit("initial code")
+        # Same commit edits code and adds a card pointing 核对: to parent commit.
+        self.write("src/decision.py", "def decide(): return 2\n")
+        self.write(TABLE, card("同提交卡", checked=f"- 核对: `{parent[:8]}`"))
+        self.commit("change code and add card with parent check")
+        self.assertNotIn("同提交卡", self.stop())
+        self.assertIn("待核卡（0）", self.lint().stdout)
+
+        # Two cards share an older valid check; only the second card is edited after a code change.
+        self.write(TABLE, card("未改卡", checked=f"- 核对: `{parent[:8]}`")
+                   + card("后改卡", checked=f"- 核对: `{parent[:8]}`"))
+        c1 = self.commit("add two cards")
+        self.write(TABLE, card("未改卡", checked=f"- 核对: `{c1[:8]}`")
+                   + card("后改卡", checked=f"- 核对: `{c1[:8]}`"))
+        self.commit("stamp both at c1")
+        self.write("src/decision.py", "def decide(): return 3\n")
+        self.commit("change code again")
+        self.write(TABLE, card("未改卡", checked=f"- 核对: `{c1[:8]}`")
+                   + card("后改卡", checked=f"- 核对: `{c1[:8]}`", extra="已同步"))
+        self.commit("revise only second card without bumping stamp")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertIn("未改卡", output)
+            self.assertNotIn("后改卡", output)
+
+        # A subsequent code change flags the second card too (baseline is its newer edit commit).
+        self.write("src/decision.py", "def decide(): return 4\n")
+        self.commit("change code after card edit")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertIn("未改卡", output)
+            self.assertIn("后改卡", output)
+
+        # A merged side-branch check that does not cover a later main-branch card edit keeps the edit baseline.
+        self.write("src/side.py", "v = 1\n")
+        self.write(TABLE, card("分支卡", "src/side.py"))
+        self.commit("base for branch test")
+        self.git("branch", "side")
+        self.write(TABLE, card("分支卡", "src/side.py", extra="主干更新"))
+        self.commit("edit card on main")
+        self.git("switch", "-q", "side")
+        self.write("src/side.py", "v = 2\n")
+        side_commit = self.commit("change code on side")
+        self.git("switch", "-q", "-")
+        self.git("merge", "--no-ff", "-qm", "merge side", "side")
+        self.write(TABLE, card("分支卡", "src/side.py", extra="主干更新", checked=f"- 核对: `{side_commit}`"))
+        output = self.stop()
+        self.assertIn("分支卡 ← src/side.py", output)
+        self.assertNotIn("核对无效", output)
+
+    def test_bare_filename_resolves_only_when_unique_and_partial_path_still_matches(self):
+        self.write("docs/design.md",
+                   "# Design\n`unique_mod.py` `runtime.py` `root_dup.py` `triage-labels.md` "
+                   "`sub/shared.py` `dup_gone.py` `root_gone.py` `one_gone.py`\n")
+        self.write("pkg/unique_mod.py", "u = 1\n")
+        self.write("a/runtime.py", "r = 1\n")
+        self.write("b/runtime.py", "r = 2\n")
+        self.write("root_dup.py", "rd = 1\n")
+        self.write("pkg/root_dup.py", "rd = 2\n")
+        self.write(".agents/skills/setup/triage-labels.md", "# Labels\n")
+        self.write("vendor/matt/setup/triage-labels.md", "# Labels\n")
+        self.write("one/sub/shared.py", "s = 1\n")
+        self.write("two/sub/shared.py", "s = 2\n")
+        dup1 = self.write("x/dup_gone.py", "d = 1\n")
+        dup2 = self.write("y/dup_gone.py", "d = 2\n")
+        root_gone1 = self.write("root_gone.py", "rg = 1\n")
+        root_gone2 = self.write("sub/root_gone.py", "rg = 2\n")
+        one_gone = self.write("z/one_gone.py", "o = 1\n")
+        self.commit("initial")
+        # An untracked file sharing unique_mod.py's basename must not affect tracked uniqueness.
+        self.write("untracked/unique_mod.py", "untracked = 1\n")
+
+        self.write("pkg/unique_mod.py", "u = 2\n")
+        self.write("a/runtime.py", "r = 10\n")
+        self.write("b/runtime.py", "r = 20\n")
+        self.write("root_dup.py", "rd = 10\n")
+        self.write("pkg/root_dup.py", "rd = 20\n")
+        self.write("two/sub/shared.py", "s = 20\n")
+        dup1.unlink()
+        dup2.unlink()
+        root_gone1.unlink()
+        root_gone2.unlink()
+        one_gone.unlink()
+        self.git("add", "-u")
+        self.git("commit", "-qm", "modify and delete files")
+
+        stop = self.stop()
+        lint = self.lint()
+        self.assertEqual((lint.returncode, lint.stderr), (0, ""))
+        drift = lint.stdout.split("文档漂移", 1)[1].split("\n文档核对无效", 1)[0]
+        missing = lint.stdout.split("找不到的路径", 1)[1].split("\n读不了的文档", 1)[0]
+        for output in (stop, drift):
+            self.assertIn("docs/design.md「Design」 → pkg/unique_mod.py", output)
+            self.assertIn("docs/design.md「Design」 → two/sub/shared.py", output)
+            self.assertIn("docs/design.md「Design」 → one_gone.py", output)
+            for ignored in ("runtime.py", "root_dup.py", "triage-labels.md", "dup_gone.py", "root_gone.py"):
+                self.assertNotIn(ignored, output)
+        self.assertIn("docs/design.md「Design」 → one_gone.py", missing)
+        for ignored in ("runtime.py", "root_dup.py", "triage-labels.md", "dup_gone.py", "root_gone.py"):
+            self.assertNotIn(ignored, missing)
+
+    def test_broken_links_checks_relative_file_existence(self):
+        self.write("docs/adr/0001-choice.md", "# 决策\n见 [不存在文件](../never-existed-adr.md)\n")
+        self.write("docs/中文目标.md", "# 中文目标\n")
+        self.write("docs/guide.md", (
+            "# 指南\n\n"
+            "## 本页标题\n"
+            "- 正常文件与带锚点: [好链](中文目标.md#任意锚点)\n"
+            "- URL 编码中文: [编码](%E4%B8%AD%E6%96%87%E7%9B%AE%E6%A0%87.md#节)\n"
+            "- 纯锚点跳过: [本页](#不查锚点)\n"
+            "- 目录链接: [决策目录](adr/)\n"
+            "- 外部与邮箱跳过: [网](https://example.invalid/404) [旧](http://example.invalid) [邮](mailto:a@example.invalid)\n"
+            "- 行内代码跳过: `[假链](missing-in-code.md)` 但 [`带代码文字`](中文目标.md)\n"
+            "```md\n[围栏内跳过](missing-in-fence.md)\n```\n"
+            "- 断链1 缺文件(基线从未存在也报): [缺文件](never-created.md)\n"
+            "- 断链2 缺文件带锚点: [缺文件锚](never-created.md#节)\n"
+            "- 断链3 越出项目根: [越界](../../outside.md)\n"
+            "- 断链4 带代码文字的断链: [`断`](missing-code-label.md)\n"
+            "- 断链5 缺目录: [缺目录](missing-dir/)\n"
+        ))
+        self.commit("add docs with links")
+
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        broken = result.stdout.split("断开的链接", 1)[1].split("\n判断表形状", 1)[0]
+        self.assertIn("断开的链接（6）", result.stdout)
+        for expected in (
+            "docs/adr/0001-choice.md「决策」 → ../never-existed-adr.md",
+            "docs/guide.md「本页标题」 → never-created.md",
+            "docs/guide.md「本页标题」 → never-created.md#节",
+            "docs/guide.md「本页标题」 → ../../outside.md",
+            "docs/guide.md「本页标题」 → missing-code-label.md",
+            "docs/guide.md「本页标题」 → missing-dir/",
+        ):
+            self.assertIn(expected, broken)
+        for ignored in (
+            "中文目标.md",
+            "#不查锚点",
+            "→ adr/",
+            "example.invalid",
+            "missing-in-code.md",
+            "missing-in-fence.md",
+        ):
+            self.assertNotIn(ignored, broken)
+
+    def test_lint_reports_open_pending_items_and_large_outside_markdown(self):
+        self.write(TABLE, (
+            card("已收口卡")
+            + "## 句号无卡\n- 定义: 句号无定义\n- 唯一实现: `src/decision.py:decide`\n- 语义例外: 无\n- 待收口: 无。\n\n"
+            + "## 单条卡\n- 定义: 单条定义\n- 唯一实现: `src/decision.py:decide`\n- 语义例外: 无\n- 待收口: 另有一份\n\n"
+            + "## 多条卡\n- 定义: 多条定义\n- 唯一实现: `src/decision.py:decide`\n- 语义例外: 无\n- 待收口:\n  - 副本一\n  - 副本二\n\n"
+        ))
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.write("AGENTS.md", "a" * 9000)
+        self.write("docs/big.md", "b" * 9000)
+        self.write(".scratch/t/spec.md", "c" * 9000)
+        self.write(".agents/skills/s/SKILL.md", "d" * 9000)
+        self.write(".claude/notes.md", "e" * 9000)
+        self.write("vendor/pkg/README.md", "f" * 9000)
+        self.write("node_modules/pkg/README.md", "g" * 9000)
+        self.write("sub/.agents/skills/x/SKILL.md", "h" * 9000)
+        self.write("exact.md", "x" * 8192)
+        self.write("notes/big.md", "y" * 8193)
+        self.write("sub/docs/nested.md", "z" * 9500)
+        self.commit("add table and markdown files")
+        # Untracked large markdown must be ignored.
+        self.write("untracked_big.md", "u" * 9000)
+
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        pending = result.stdout.split("未清待收口", 1)[1].split("\n孤儿详情", 1)[0]
+        self.assertIn("未清待收口（2）", result.stdout)
+        self.assertIn("单条卡（1 条）", pending)
+        self.assertIn("多条卡（2 条）", pending)
+        self.assertNotIn("已收口卡", pending)
+        self.assertNotIn("句号无卡", pending)
+
+        outside = result.stdout.split("docs 外的大 Markdown", 1)[1]
+        self.assertIn("docs 外的大 Markdown（2）", result.stdout)
+        self.assertIn("9500 字节  sub/docs/nested.md", outside)
+        self.assertIn("8193 字节  notes/big.md", outside)
+        for excluded in (
+            "AGENTS.md", "docs/big.md", ".scratch/", ".agents/", ".claude/",
+            "vendor/", "node_modules/", "exact.md", "untracked_big.md",
+        ):
+            self.assertNotIn(excluded, outside)
+
+    def test_stop_skips_lint_only_checks(self):
+        self.write("AGENTS.md", "# Rules\n[断](missing.md)\n")
+        self.write(TABLE, "## 挂着卡\n- 定义: 定义\n- 唯一实现: `src/decision.py:decide`\n- 语义例外: 无\n- 待收口: 未收\n")
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.write("big.md", "x" * 9000)
+        self.commit("docs(lint): initial")
+
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            with mock.patch.object(doc_sync, "lint_trend", side_effect=AssertionError("Stop must not run lint_trend")), \
+                 mock.patch.object(doc_sync, "broken_links", side_effect=AssertionError("Stop must not run broken_links")), \
+                 mock.patch.object(doc_sync, "open_pending_items", side_effect=AssertionError("Stop must not run open_pending_items")), \
+                 mock.patch.object(doc_sync, "large_outside_markdown", side_effect=AssertionError("Stop must not run large_outside_markdown")):
+                doc_sync.reminder(self.root, self.root, self.root)
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_card_stamp_only_rewrite_does_not_advance_baseline(self):
+        self.write("src/decision.py", "def decide(): return 1\n")
+        checked = self.commit("initial code")
+        self.write(TABLE, card("缩写核对卡", checked=f"- 核对: `{checked}`"))
+        self.commit("add card with full hash")
+        self.write("src/decision.py", "def decide(): return 2\n")
+        self.commit("change implementation")
+        # Only abbreviating the 核对: hash without changing the card body must keep baseline at `checked`.
+        self.write(TABLE, card("缩写核对卡", checked=f"- 核对: `{checked[:8]}`"))
+        self.commit("abbreviate check hash only")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertIn("缩写核对卡 ← src/decision.py", output)
+
+    def test_partial_path_with_spaces_resolves_to_tracked_file(self):
+        self.write("docs/design.md", "# Design\n`sub dir/run.py`\n")
+        self.write("lib/sub dir/run.py", "run = 1\n")
+        self.commit("initial")
+        self.write("lib/sub dir/run.py", "run = 2\n")
+        self.commit("change spaced file")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertIn("docs/design.md「Design」 → lib/sub dir/run.py", output)
+
+    def test_ambiguous_short_check_hash_is_invalid(self):
+        self.write("src/decision.py", "def decide(): return 1\n")
+        commit = self.commit("initial")
+        self.write(TABLE, card("歧义短号卡", checked=f"- 核对: `{commit[:8]}`"))
+        self.commit("add card")
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            orig_git = doc_sync.git
+
+            def ambiguous_rev_parse(cwd, deadline, *args):
+                if args[:2] == ("rev-parse", "--verify") and args[2] == f"{commit[:8]}^{{commit}}":
+                    return None
+                return orig_git(cwd, deadline, *args)
+
+            with mock.patch.object(doc_sync, "git", side_effect=ambiguous_rev_parse):
+                cards, *_ = doc_sync.document_checks(self.root, time.monotonic() + 10)
+            self.assertEqual(cards, [("歧义短号卡", [], True)])
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_is_ancestor_memoizes_and_enforces_deadline(self):
+        self.write("src/decision.py", "v = 1\n")
+        c1 = self.commit("first")
+        self.write("src/decision.py", "v = 2\n")
+        c2 = self.commit("second")
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            cache = {}
+            with mock.patch.object(doc_sync, "git_run", wraps=doc_sync.git_run) as spy:
+                deadline = time.monotonic() + 10
+                self.assertTrue(doc_sync.is_ancestor(self.root, deadline, c1, c2, cache))
+                self.assertTrue(doc_sync.is_ancestor(self.root, deadline, c1, c2, cache))
+                self.assertEqual(spy.call_count, 1)
+            with self.assertRaises(TimeoutError):
+                doc_sync.is_ancestor(self.root, time.monotonic() - 1, c1, c2)
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_unborn_head_vs_git_history_failure(self):
+        # Unborn repository (no commits yet) must succeed cleanly with empty head.
+        self.write(TABLE, card("未提交卡"))
+        self.write("src/decision.py", "v = 1\n")
+        lint_unborn = self.lint()
+        self.assertEqual((lint_unborn.returncode, lint_unborn.stderr), (0, ""))
+        self.assertIn("尚无 docs(lint): 提交", lint_unborn.stdout)
+
+        commit = self.commit("initial")
+        self.write(TABLE, card("有效卡", checked=f"- 核对: `{commit[:8]}`"))
+        self.commit("add valid check")
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            orig_git = doc_sync.git
+            orig_run = doc_sync.git_run
+
+            def fail_head(cwd, deadline, *args):
+                if args[:2] == ("rev-parse", "--verify") and args[2] == "HEAD":
+                    return None
+                if args[:1] == ("symbolic-ref",):
+                    return None
+                return orig_git(cwd, deadline, *args)
+
+            with mock.patch.object(doc_sync, "git", side_effect=fail_head):
+                with self.assertRaises(RuntimeError):
+                    doc_sync.document_checks(self.root, time.monotonic() + 10)
+
+            def fail_merge_base(root, deadline, *args):
+                if args[:2] == ("merge-base", "--is-ancestor"):
+                    return subprocess.CompletedProcess(args, 128, b"", b"fatal: error")
+                return orig_run(root, deadline, *args)
+
+            with mock.patch.object(doc_sync, "git_run", side_effect=fail_merge_base):
+                with self.assertRaises(RuntimeError):
+                    doc_sync.is_ancestor(self.root, time.monotonic() + 10, commit, "0" * 40)
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_implicit_checks_handles_newline_subdir(self):
+        sub = self.root / "sub\ndir"
+        (sub / "src").mkdir(parents=True)
+        (sub / "docs/rules").mkdir(parents=True)
+        (sub / "src/decision.py").write_text("v = 1\n", encoding="utf-8")
+        (sub / TABLE).write_text(card("换行目录卡"), encoding="utf-8")
+        self.commit("initial in newline subdir")
+        (sub / "src/decision.py").write_text("v = 2\n", encoding="utf-8")
+        self.commit("change in newline subdir")
+
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            cards, *_ = doc_sync.document_checks(sub, time.monotonic() + 10)
+            self.assertEqual(cards, [("换行目录卡", ["src/decision.py"], False)])
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_lint_trend_handles_crlf_checkout_without_false_bloat(self):
+        self.write(".gitattributes", "*.md text eol=crlf\n")
+        agents_text, guide_text = "line1\nline2\n", "# Title\nbody\n"
+        self.write("AGENTS.md", agents_text)
+        self.write("docs/guide.md", guide_text)
+        lint_commit = self.commit("docs(lint): crlf baseline")
+        (self.root / "AGENTS.md").unlink()
+        (self.root / "docs/guide.md").unlink()
+        self.git("checkout", "--", "AGENTS.md", "docs/guide.md")
+        self.assertIn(b"\r\n", (self.root / "AGENTS.md").read_bytes())
+        expected_blob_bytes = len(agents_text.encode("utf-8")) + len(guide_text.encode("utf-8"))
+
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        trend = result.stdout.split("较上次 lint", 1)[1].split("\ndocs 外的大 Markdown", 1)[0]
+        self.assertIn(
+            f"总字节: {expected_blob_bytes} → {expected_blob_bytes}（+0，相对 {lint_commit[:7]}，按已提交内容计）",
+            trend,
+        )
+        self.assertNotIn("膨胀", trend)

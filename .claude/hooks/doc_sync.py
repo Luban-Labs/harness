@@ -6,8 +6,10 @@ from itertools import combinations
 import os
 from pathlib import Path, PurePosixPath
 import re
+import subprocess
 import sys
 import time
+from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 
@@ -23,14 +25,19 @@ LINT_BUDGET = 30
 LIST_LIMIT = 3
 ARCHIVE_THRESHOLD = 5
 SIMILAR_MIN_SHARED = 8
+LARGE_DOC_BYTES = 8192
 ARCHIVE = PurePosixPath(".scratch/archive")
 LINT_SUBJECT = "docs(lint):"
+OUTSIDE_DOC_EXCLUDED = frozenset({".scratch", ".agents", ".claude", "vendor", "node_modules"})
 DOCUMENT_CHECK = re.compile(r"\s*<!--\s*核对\s*[:：]\s*(.*?)\s*-->\s*")
+CARD_CHECK_LINE = re.compile(r"^-\s*核对\s*[:：]")
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$")
 PATH_NAME = re.compile(r"[\w./-]+")
 GLOB_META = frozenset("*?[]\\")
 FILE_SUFFIX = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}")
+LINK_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+MD_LINK = re.compile(r"(?<![!\\])\[[^\]\r\n]*\]\(([^)\r\n]+)\)")
 
 
 def check_time(deadline):
@@ -45,6 +52,32 @@ def git_text(root, deadline, *args):
     return value
 
 
+def git_run(root, deadline, *args):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("repository check ran out of time")
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, timeout=remaining)
+
+
+def git_head(root, deadline):
+    """Return HEAD hash, '' only on a confirmed unborn branch, or raise on git failure."""
+    if (resolved := git(root, deadline, "rev-parse", "--verify", "HEAD")) is not None:
+        return resolved.strip()
+    if (ref := (git(root, deadline, "symbolic-ref", "--quiet", "HEAD") or "").strip()):
+        exists = git_run(root, deadline, "show-ref", "--verify", "--quiet", ref)
+        if exists.returncode == 1 and not exists.stderr:
+            return ""
+    raise RuntimeError("git rev-parse HEAD failed")
+
+
+def git_prefix(root, deadline, top=None):
+    resolved = Path(root).resolve()
+    if top is not None and resolved.is_relative_to(top):
+        rel = resolved.relative_to(top).as_posix()
+        return "" if rel == "." else f"{rel}/"
+    return git_text(root, deadline, "rev-parse", "--show-prefix").removesuffix("\n")
+
+
 def path_history(root, deadline, revision, paths):
     """Read first-parent commit/path batches newest first."""
     if not paths or not revision:
@@ -52,92 +85,136 @@ def path_history(root, deadline, revision, paths):
     output = git_text(root, deadline, "--literal-pathspecs", "log", "--first-parent",
                       "--relative", "--diff-merges=first-parent", "--no-renames",
                       "--format=%x00%H", "--name-only", "-z", revision, "--", *sorted(paths))
-    batches = []
-    fields = iter(output.split("\0"))
+    batches, fields = [], iter(output.split("\0"))
     for field in fields:
         check_time(deadline)
         if not field:
             if commit := next(fields, None):
                 batches.append((commit, set()))
         else:
-            # Git adds one line break before its first filename in each batch.
             changed = batches[-1][1]
             changed.add(field if changed else field.removeprefix("\n"))
     return batches
 
 
-def implicit_checks(root, deadline, history, names):
-    """Find the last commit changing each named card, including text removed from it."""
+def card_body(section):
+    """Strip unfenced 核对: lines so stamp-only edits do not advance a card's baseline."""
+    return "\n".join(line for line, fenced in markdown_fences(section.splitlines())
+                     if fenced or not CARD_CHECK_LINE.match(line)).rstrip()
+
+
+def implicit_checks(root, deadline, history, names, *, stop_at=None, prefix=None):
+    """Find the last commit changing each named card's body (excluding 核对:), including removals."""
     if not history or not names:
         return {}
-    prefix = git_text(root, deadline, "rev-parse", "--show-prefix").removesuffix("\n")
+    prefix = git_prefix(root, deadline) if prefix is None else prefix
 
     def cards_at(commit):
         text = git(root, deadline, "show", f"{commit}:{prefix}{CORE_TABLE}") if commit else None
-        return {name: section for name, _, section in core_judgment_entries(root, deadline, text=text or "")}
+        return {n: card_body(s) for n, _, s in core_judgment_entries(root, deadline, text=text or "")}
 
-    checked, commit = {}, history[0]
+    edited, commit = {}, history[0]
     current = cards_at(commit)
     pending = names & current.keys()
     for older in [*history[1:], None]:
+        if stop_at:
+            pending -= {name for name in pending if stop_at.get(name) == commit}
         if not pending:
             break
         previous = cards_at(older)
         for name in tuple(pending):
             check_time(deadline)
             if current[name] != previous.get(name):
-                checked[name] = commit
+                edited[name] = commit
                 pending.remove(name)
         current, commit = previous, older
-    return checked
+    return edited
 
 
-def is_ancestor(root, deadline, earlier, later):
-    return earlier == later or git(root, deadline, "merge-base", "--is-ancestor", earlier, later) is not None
+def is_ancestor(root, deadline, earlier, later, cache=None):
+    check_time(deadline)
+    if earlier == later:
+        return True
+    key = (earlier, later)
+    if cache is not None and key in cache:
+        return cache[key]
+    res = git_run(root, deadline, "merge-base", "--is-ancestor", earlier, later)
+    if res.returncode not in (0, 1):
+        raise RuntimeError("git merge-base failed")
+    result = res.returncode == 0
+    if cache is not None:
+        cache[key] = result
+    return result
 
 
-def valid_check_commits(root, deadline, head, stamps):
-    """Resolve check hashes that name a commit on HEAD's history."""
+def valid_check_commits(root, deadline, head, stamps, *, verified=None, ancestors=None):
+    """Resolve check hashes via git rev-parse and verify ancestry on HEAD."""
     if not head:
         return {}
     explicit = {}
     for stamp in sorted({value for value in stamps if value}):
-        base = (git(root, deadline, "rev-parse", "--verify", f"{stamp}^{{commit}}") or "").strip()
-        if base and is_ancestor(root, deadline, base, head):
+        check_time(deadline)
+        if verified is not None and stamp in verified:
+            base = verified[stamp]
+        else:
+            resolved = (git(root, deadline, "rev-parse", "--verify", f"{stamp}^{{commit}}") or "").strip()
+            base = resolved if resolved and is_ancestor(root, deadline, resolved, head, ancestors) else None
+            if verified is not None:
+                verified[stamp] = base
+        if base:
             explicit[stamp] = base
     return explicit
 
 
-def card_references(root, deadline, head, entries, table_history):
+def newer_baseline(root, deadline, head, edited, checked, ancestors=None):
+    """Use an explicit check commit only when it covers the latest recorded edit."""
+    if checked and (not edited or checked == head or (edited != head and is_ancestor(root, deadline, edited, checked, ancestors))):
+        return checked
+    return edited
+
+
+def card_references(root, deadline, head, entries, table_history, *, verified=None, ancestors=None, prefix=None):
     """Pair cited files with a check commit and flag any unusable explicit check."""
-    cards = []
-    for name, implementations, section in entries:
-        fields = parse_section_fields(section)[0]
-        if implementations or "核对" in fields:
-            cards.append((name, {path for path, _ in implementations},
-                          checked_commit(fields.get("核对", "")), "核对" in fields))
-    explicit = valid_check_commits(root, deadline, head, (stamp for _, _, stamp, _ in cards))
-    implicit = implicit_checks(root, deadline, table_history,
-                               {name for name, paths, stamp, _ in cards if paths and stamp not in explicit})
-    return [(name, paths, explicit.get(stamp, implicit.get(name)), declared and stamp not in explicit)
+    cards = [
+        (name, {path for path, _ in impls}, checked_commit(fields.get("核对", "")), "核对" in fields)
+        for name, impls, section in entries
+        for fields in (parse_section_fields(section)[0],)
+        if impls or "核对" in fields
+    ]
+    explicit = valid_check_commits(root, deadline, head, (s for _, _, s, _ in cards),
+                                   verified=verified, ancestors=ancestors)
+    need_implicit, stop_at, latest_table = set(), {}, (table_history[0] if table_history else None)
+    for name, paths, stamp, _ in cards:
+        if not paths:
+            continue
+        checked = explicit.get(stamp)
+        if checked is None:
+            need_implicit.add(name)
+            stop_at[name] = None
+        elif latest_table and checked != head and (latest_table == head or not is_ancestor(root, deadline, latest_table, checked, ancestors)):
+            need_implicit.add(name)
+            stop_at[name] = checked if name not in stop_at else (checked if stop_at[name] == checked else None)
+    implicit = implicit_checks(root, deadline, table_history, need_implicit, stop_at=stop_at, prefix=prefix)
+    return [(name, paths, newer_baseline(root, deadline, head, implicit.get(name), explicit.get(stamp), ancestors),
+             declared and stamp not in explicit)
             for name, paths, stamp, declared in cards]
 
 
-def diff_content_paths(root, deadline, base, head, specs):
+def diff_content_paths(root, deadline, base, head, specs, *, base_paths=None):
     """List paths between base and head whose content, presence, or file type differs."""
     output = git_text(root, deadline, "diff", "--relative", "--raw", "--no-abbrev",
                       "--no-renames", "-z", base, head, "--", *specs)
-    paths = set()
-    fields = iter(output.split("\0"))
+    paths, fields = set(), iter(output.split("\0"))
     for meta in fields:
         check_time(deadline)
         if not meta:
             continue
-        path = next(fields, "")
-        parts = meta.removeprefix(":").split()
+        path, parts = next(fields, ""), meta.removeprefix(":").split()
         if len(parts) < 5 or not path:
             continue
         src_mode, dst_mode, src_oid, dst_oid, status = parts[:5]
+        if base_paths is not None and status != "A":
+            base_paths.add(path)
         if src_oid != dst_oid or status != "M" or src_mode[:3] != dst_mode[:3]:
             paths.add(path)
     return paths
@@ -145,45 +222,95 @@ def diff_content_paths(root, deadline, base, head, specs):
 
 def changed_since(root, deadline, head, literal_refs, suffix_refs=()):
     """Find cited paths whose tree content differs between each baseline and HEAD."""
-    literal = defaultdict(set)
-    suffix = defaultdict(set)
-    for base, paths in literal_refs:
-        check_time(deadline)
-        if head and base and base != head and paths:
-            literal[base].update(paths)
-    for base, paths in suffix_refs:
-        check_time(deadline)
-        if head and base and base != head and paths:
-            suffix[base].update(paths)
+    literal, suffix = defaultdict(set), defaultdict(set)
+    for bucket, refs in ((literal, literal_refs), (suffix, suffix_refs)):
+        for base, paths in refs:
+            check_time(deadline)
+            if head and base and base != head and paths:
+                bucket[base].update(paths)
     changed = {}
     for base in sorted(literal.keys() | suffix.keys()):
         check_time(deadline)
-        specs = [f":(literal){path}" for path in sorted(literal[base] | suffix[base])]
-        for path in sorted(suffix[base]):
-            if PATH_NAME.fullmatch(path) and GLOB_META.isdisjoint(path):
-                specs.append(f":(glob)**/{path}")
-        diff_paths = diff_content_paths(root, deadline, base, head, specs)
-        by_name = defaultdict(list)
-        for name in diff_paths:
-            by_name[name.rsplit("/", 1)[-1]].append(name)
+        specs = [f":(literal){p}" for p in sorted(literal[base] | suffix[base])]
+        specs.extend(f":(glob)**/{p}" for p in sorted(suffix[base])
+                     if PATH_NAME.fullmatch(p) and GLOB_META.isdisjoint(p))
+        src_paths = set()
+        diff_paths = diff_content_paths(root, deadline, base, head, specs, base_paths=src_paths)
+        by_name, src_by_name = index_by_name(diff_paths), index_by_name(src_paths)
         matched_suffix = set()
         for ref in suffix[base]:
-            tail = "/" + ref
-            if ref in diff_paths or any(name.endswith(tail) for name in by_name.get(ref.rsplit("/", 1)[-1], ())):
+            if "/" in ref:
+                tail = "/" + ref
+                if ref in diff_paths or any(n.endswith(tail) for n in by_name.get(ref.rsplit("/", 1)[-1], ())):
+                    matched_suffix.add(ref)
+            elif len(src_by_name.get(ref, ())) == 1 and by_name.get(ref):
                 matched_suffix.add(ref)
         changed[base] = (literal[base] & diff_paths, matched_suffix)
     return changed
 
 
 def tracked_files(root, deadline):
-    return {name for name in git_text(root, deadline, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0") if name}
+    return {name for name in git_text(root, deadline, "ls-files", "-z").split("\0") if name}
 
 
-def document_references(root, text, deadline, tracked):
-    """Read unique section/path references and the standalone check comment.
+def index_by_name(paths):
+    by_name = defaultdict(list)
+    for name in sorted(paths):
+        by_name[name.rsplit("/", 1)[-1]].append(name)
+    return by_name
 
-    A bare or partial path (`judgments.py`, `hooks/judgments.py`) resolves to every tracked file it ends.
-    """
+
+def inspect_citation(root, token, parts, file_suffix, path_cache):
+    """Resolve root / token once and return (ok, is_file, plausible)."""
+    if token in path_cache:
+        return path_cache[token]
+    _, path = resolve_project_path(root, root / token)
+    result = (False, False, False)
+    if path is not None:
+        try:
+            if not path.is_dir():
+                plausible = bool(PATH_NAME.fullmatch(token) and (
+                    file_suffix or (len(parts) > 1 and (root / parts[0]).is_dir())
+                ))
+                result = (True, path.is_file(), plausible)
+        except OSError:
+            pass
+    path_cache[token] = result
+    return result
+
+
+def resolve_citation(token, is_file, file_suffix, candidates, has_git, is_project_file):
+    """Resolve bare names by tracked uniqueness and partial paths by tracked suffix; None falls back."""
+    if "/" not in token:
+        if not has_git:
+            return None
+        if len(candidates) > 1:
+            return []
+        if len(candidates) == 1:
+            name = candidates[0]
+            if name == token:
+                return [(token, True)] if is_file else None
+            return ([(name, True)] if is_project_file(name) else None) if file_suffix else []
+        return [] if is_file else None
+    if not is_file:
+        suffix = "/" + token
+        if found := [(n, True) for n in candidates if n.endswith(suffix) and is_project_file(n)]:
+            return found
+    return None
+
+
+def document_references(root, text, deadline, tracked, *, by_name=None, path_cache=None, inspected=None, has_git=None):
+    """Read unique section/path references and the standalone check comment."""
+    by_name = index_by_name(tracked) if by_name is None else by_name
+    path_cache = {} if path_cache is None else path_cache
+    inspected = {} if inspected is None else inspected
+    has_git = bool(tracked) if has_git is None else has_git
+
+    def is_project_file(name):
+        if name not in inspected:
+            inspected[name] = inspect_project_file(root, name)[0] == "ok"
+        return inspected[name]
+
     title, seen, references, stamp = "", set(), [], None
     for line, fenced in markdown_fences(text.splitlines()):
         check_time(deadline)
@@ -197,53 +324,29 @@ def document_references(root, text, deadline, tracked):
         for match in CODE_SPAN.finditer(line):
             token = match[2].strip().partition(":")[0].removeprefix("./")
             parts = token.split("/")
-            if (not token or len(token) > 4096 or not token.isprintable()
-                    or any(part in {"", ".", ".."} for part in parts)):
+            if not token or len(token) > 4096 or not token.isprintable() or any(p in {"", ".", ".."} for p in parts):
                 continue
-            _, path = resolve_project_path(root, root / token)
-            if path is None:
+            file_suffix = FILE_SUFFIX.fullmatch(os.path.splitext(parts[-1])[1])
+            candidates = by_name.get(parts[-1], ())
+            if has_git and not candidates and not (PATH_NAME.fullmatch(token) and ("/" in token or file_suffix)):
                 continue
-            try:
-                if path.is_dir():
-                    continue
-                is_file = path.is_file()
-                file_suffix = FILE_SUFFIX.fullmatch(Path(token).suffix)
-                plausible = PATH_NAME.fullmatch(token) and (
-                    file_suffix or (len(parts) > 1 and (root / parts[0]).is_dir())
-                )
-            except OSError:
+            ok, is_file, plausible = inspect_citation(root, token, parts, file_suffix, path_cache)
+            if not ok:
                 continue
-            if not is_file and ("/" in token or file_suffix):
-                suffix = "/" + token
-                found = sorted(name for name in tracked if name.endswith(suffix)
-                               and inspect_project_file(root, name)[0] == "ok")
-                if found:
-                    for name in found:
-                        if (title, name) not in seen:
-                            seen.add((title, name))
-                            references.append((title, name, True))
-                    continue
-            if (title, token) in seen or not (is_file or plausible):
-                continue
-            seen.add((title, token))
-            references.append((title, token, is_file))
+            resolved = resolve_citation(token, is_file, file_suffix, candidates, has_git, is_project_file)
+            for name, exact in (resolved if resolved is not None else ([(token, is_file)] if (is_file or plausible) else ())):
+                if (title, name) not in seen:
+                    seen.add((title, name))
+                    references.append((title, name, exact))
     return references, stamp
 
 
-def document_baselines(root, deadline, head, latest, documents):
+def document_baselines(root, deadline, head, latest, documents, *, verified=None, ancestors=None):
     stamps = {doc: checked_commit(stamp) for doc, (_, stamp) in documents.items() if stamp is not None}
-    explicit = valid_check_commits(root, deadline, head, stamps.values())
+    explicit = valid_check_commits(root, deadline, head, stamps.values(), verified=verified, ancestors=ancestors)
     invalid = [doc for doc, stamp in stamps.items() if stamp not in explicit]
-    baselines = {}
-    for doc in documents:
-        check_time(deadline)
-        edited = latest.get(doc)
-        checked = explicit.get(stamps.get(doc))
-        # A check from a different branch does not cover a later edit to this document.
-        if checked and (not edited or checked == head or is_ancestor(root, deadline, edited, checked)):
-            baselines[doc] = checked
-        else:
-            baselines[doc] = edited
+    baselines = {doc: newer_baseline(root, deadline, head, latest.get(doc), explicit.get(stamps.get(doc)), ancestors)
+                 for doc in documents}
     return baselines, invalid
 
 
@@ -258,9 +361,7 @@ def document_files(root, deadline):
     for folder, dirs, files in os.walk(docs, followlinks=False):
         check_time(deadline)
         dirs.sort()
-        for name in sorted(files):
-            if name.endswith(".md"):
-                yield (Path(folder) / name).relative_to(root).as_posix()
+        yield from ((Path(folder) / n).relative_to(root).as_posix() for n in sorted(files) if n.endswith(".md"))
 
 
 def missing_file(root, path):
@@ -285,11 +386,9 @@ def tree_files(root, deadline, commit):
 
 def missing_citations(root, deadline, documents, doc_bases):
     """Find cited paths absent now that existed in their document's baseline commit."""
-    missing = []
-    trees = {}
+    missing, trees = [], {}
     for doc, (references, _) in documents.items():
-        base = doc_bases[doc]
-        if not base:
+        if not (base := doc_bases[doc]):
             continue
         for title, path, _ in references:
             check_time(deadline)
@@ -298,16 +397,18 @@ def missing_citations(root, deadline, documents, doc_bases):
             if base not in trees:
                 trees[base] = tree_files(root, deadline, base)
             files, by_name = trees[base]
-            suffix = "/" + path
-            if path in files or any(name.endswith(suffix) for name in by_name.get(path.rsplit("/", 1)[-1], ())):
+            if "/" in path:
+                existed = path in files or any(n.endswith("/" + path) for n in by_name.get(path.rsplit("/", 1)[-1], ()))
+            else:
+                existed = len(by_name.get(path, ())) == 1
+            if existed:
                 missing.append((doc, title, path))
     return missing
 
 
-def document_checks(root, deadline):
-    """Collect the same pending cards and document drift for intake and lint."""
-    entries, documents, sizes, unreadable = [], {}, {}, []
-    tracked = tracked_files(root, deadline) if git_root(root, deadline) is not None else set()
+def load_documents(root, deadline, top):
+    """Read sizes, core judgment entries, and parsed citations with per-document error isolation."""
+    entries, documents, sizes, unreadable, raw_docs = [], {}, {}, [], []
     for relative in document_files(root, deadline):
         check_time(deadline)
         status, doc = inspect_project_file(root, relative)
@@ -320,70 +421,215 @@ def document_checks(root, deadline):
             if relative == CORE_TABLE:
                 entries = core_judgment_entries(root, deadline, text=read_no_follow(doc))
             elif not relative.startswith("docs/adr/"):
-                documents[relative] = document_references(root, read_no_follow(doc), deadline, tracked)
+                raw_docs.append((relative, read_no_follow(doc)))
         except TimeoutError:
             raise
         except (OSError, RuntimeError, ValueError):
             unreadable.append(relative)
-    head = (git(root, deadline, "rev-parse", "--verify", "HEAD") or "").strip()
-    history = path_history(root, deadline, head, {CORE_TABLE, *documents})
+    if raw_docs:
+        tracked = tracked_files(root, deadline) if top is not None else set()
+        by_name, path_cache, inspected = index_by_name(tracked), {}, {}
+        for relative, text in raw_docs:
+            try:
+                documents[relative] = document_references(
+                    root, text, deadline, tracked,
+                    by_name=by_name, path_cache=path_cache, inspected=inspected, has_git=top is not None,
+                )
+            except TimeoutError:
+                raise
+            except (OSError, RuntimeError, ValueError):
+                unreadable.append(relative)
+    return entries, documents, sizes, unreadable
+
+
+def document_checks(root, deadline, *, top=None):
+    """Collect the same pending cards and document drift for intake and lint."""
+    root = Path(root).resolve()
+    top = git_root(root, deadline) if top is None else top
+    entries, documents, sizes, unreadable = load_documents(root, deadline, top)
+    if top is not None and (entries or documents):
+        head = git_head(root, deadline)
+        history = path_history(root, deadline, head, ({CORE_TABLE} if entries else set()) | documents.keys())
+    else:
+        head, history = None, []
     latest = {}
     for commit, paths in history:
         for path in paths:
             latest.setdefault(path, commit)
     table_history = [commit for commit, paths in history if CORE_TABLE in paths]
-    card_refs = card_references(root, deadline, head, entries, table_history)
-    doc_bases, invalid_docs = document_baselines(root, deadline, head, latest, documents)
+    verified, ancestors = {}, {}
+    prefix = git_prefix(root, deadline, top) if top is not None else ""
+    card_refs = card_references(root, deadline, head, entries, table_history,
+                                verified=verified, ancestors=ancestors, prefix=prefix)
+    doc_bases, invalid_docs = document_baselines(root, deadline, head, latest, documents,
+                                                 verified=verified, ancestors=ancestors)
     changed = changed_since(
-        root,
-        deadline,
-        head,
-        [
-            *((base, paths) for _, paths, base, _ in card_refs),
-            *((doc_bases[doc], {path for _, path, resolved in refs if resolved and not path.endswith(".md")})
-              for doc, (refs, _) in documents.items() if refs),
-        ],
-        [
-            *((doc_bases[doc], {path for _, path, resolved in refs if not resolved and not path.endswith(".md")})
-              for doc, (refs, _) in documents.items() if refs),
-        ],
+        root, deadline, head,
+        [*((base, paths) for _, paths, base, _ in card_refs),
+         *((doc_bases[doc], {p for _, p, ok in refs if ok and not p.endswith(".md")})
+           for doc, (refs, _) in documents.items() if refs)],
+        [*((doc_bases[doc], {p for _, p, ok in refs if not ok and not p.endswith(".md")})
+           for doc, (refs, _) in documents.items() if refs)],
     )
-    drift = []
-    for doc, (references, _) in documents.items():
-        exact, suffix = changed.get(doc_bases[doc], ((), ()))
-        for title, path, resolved in references:
-            check_time(deadline)
-            # Only code drifts a document; a document named by another has its own checks.
-            if not path.endswith(".md") and path in (exact if resolved else suffix):
-                drift.append((doc, title, path))
-    cards = []
-    for name, paths, base, invalid in card_refs:
-        exact, _ = changed.get(base, ((), ()))
-        touched = paths.intersection(exact)
-        if invalid or touched:
-            cards.append((name, sorted(touched), invalid))
-    return cards, drift, invalid_docs, documents, doc_bases, sizes, entries, unreadable
+    drift = [(doc, title, path) for doc, (refs, _) in documents.items()
+             for exact, suffix in (changed.get(doc_bases[doc], ((), ())),)
+             for title, path, ok in refs if not path.endswith(".md") and path in (exact if ok else suffix)]
+    cards = [(name, sorted(touched), invalid) for name, paths, base, invalid in card_refs
+             for touched in (paths.intersection(changed.get(base, ((), ()))[0]),) if invalid or touched]
+    return cards, drift, invalid_docs, documents, doc_bases, sizes, entries, unreadable, head
 
 
-def recent_archives(root, deadline):
-    names = {task["name"] for task in archived_tasks(root, deadline=deadline)}
-    if len(names) < ARCHIVE_THRESHOLD:
-        return len(names)
-    if not git(root, deadline, "rev-parse", "--verify", "HEAD"):
-        return len(names)
-    for row in git_text(root, deadline, "log", "--format=%H%x00%s", "HEAD").splitlines():
+def last_lint_commit(root, deadline, *, head=None):
+    """Find the most recent commit on HEAD whose subject starts with docs(lint):."""
+    head = git_head(root, deadline) if head is None else head
+    if not head:
+        return None
+    for row in git_text(root, deadline, "log", "--fixed-strings", f"--grep={LINT_SUBJECT}",
+                        "--format=%H%x00%s", head).splitlines():
         check_time(deadline)
         commit, _, subject = row.partition("\0")
-        if not subject.startswith(LINT_SUBJECT):
-            continue
-        for item in git_text(root, deadline, "ls-tree", "-rz", commit, "--", str(ARCHIVE)).split("\0"):
-            check_time(deadline)
-            meta, _, name = item.partition("\t")
-            path = PurePosixPath(name)
-            if meta.startswith("100") and path.name == "spec.md" and path.parent.parent == ARCHIVE:
-                names.discard(path.parent.name)
-        break
+        if subject.startswith(LINT_SUBJECT):
+            return commit
+    return None
+
+
+def recent_archives(root, deadline, *, top=None, head=None):
+    names = {task["name"] for task in archived_tasks(root, deadline=deadline)}
+    if len(names) < ARCHIVE_THRESHOLD or (git_root(root, deadline) if top is None else top) is None:
+        return len(names)
+    if not (commit := last_lint_commit(root, deadline, head=head)):
+        return len(names)
+    for item in git_text(root, deadline, "ls-tree", "-rz", commit, "--", str(ARCHIVE)).split("\0"):
+        check_time(deadline)
+        meta, _, name = item.partition("\t")
+        path = PurePosixPath(name)
+        if meta.startswith("100") and path.name == "spec.md" and path.parent.parent == ARCHIVE:
+            names.discard(path.parent.name)
     return len(names)
+
+
+def commit_doc_stats(root, deadline, commit, prefix=""):
+    """Measure committed blob total bytes of long-term docs and core judgment card count at a commit."""
+    total_bytes, has_table = 0, False
+    for item in git_text(root, deadline, "ls-tree", "-rz", "--long", commit, "--", "AGENTS.md", "docs").split("\0"):
+        check_time(deadline)
+        meta, sep, name = item.partition("\t")
+        parts = meta.split()
+        if not sep or not name or len(parts) < 4 or not parts[0].startswith("100") or parts[1] != "blob" or not parts[3].isdigit():
+            continue
+        if name == "AGENTS.md" or (name.startswith("docs/") and name.endswith(".md")):
+            total_bytes += int(parts[3])
+            has_table = has_table or name == CORE_TABLE
+    text = git_text(root, deadline, "show", f"{commit}:{prefix}{CORE_TABLE}") if has_table else None
+    return total_bytes, len(core_judgment_entries(root, deadline, text=text)) if text is not None else 0
+
+
+def lint_trend(root, deadline, *, top=None, head=None):
+    """Compare committed blob bytes and card count between the latest docs(lint): commit and HEAD."""
+    top = git_root(root, deadline) if top is None else top
+    head = (git_head(root, deadline) if head is None else head) if top is not None else ""
+    if not head:
+        return [f"总字节: 0（尚无 {LINT_SUBJECT} 提交，按已提交内容计）", "判断表卡片: 0"]
+    prefix = git_prefix(root, deadline, top)
+    now_bytes, now_cards = commit_doc_stats(root, deadline, head, prefix=prefix)
+    commit = last_lint_commit(root, deadline, head=head)
+    if not commit:
+        return [f"总字节: {now_bytes}（尚无 {LINT_SUBJECT} 提交，按已提交内容计）", f"判断表卡片: {now_cards}"]
+    prev_bytes, prev_cards = (now_bytes, now_cards) if commit == head else commit_doc_stats(root, deadline, commit, prefix=prefix)
+    lines = [
+        f"总字节: {prev_bytes} → {now_bytes}（{now_bytes - prev_bytes:+d}，相对 {commit[:7]}，按已提交内容计）",
+        f"判断表卡片: {prev_cards} → {now_cards}（{now_cards - prev_cards:+d}）",
+    ]
+    if now_cards <= prev_cards and now_bytes > prev_bytes:
+        lines.append("膨胀: 卡片数没涨而文档字节在涨")
+    return lines
+
+
+def link_exists(root, doc_path, raw_path):
+    """Check whether a relative or repo-root link points to an existing file or directory inside root."""
+    outside = False
+    for item in dict.fromkeys((raw_path, unquote(raw_path))):
+        if "\x00" in item:
+            continue
+        status, resolved = resolve_project_path(root, (root / item.lstrip("/")) if item.startswith("/") else (doc_path.parent / item))
+        if status == "outside":
+            outside = True
+        elif status == "ok":
+            try:
+                if resolved.is_dir() if item.endswith("/") else (resolved.is_file() or resolved.is_dir()):
+                    return "ok"
+            except OSError:
+                pass
+    return "outside" if outside else "missing"
+
+
+def broken_links(root, deadline):
+    """Check single-line Markdown relative file links across AGENTS.md and docs/."""
+    root, broken, seen = Path(root).resolve(), [], set()
+    for relative in document_files(root, deadline):
+        check_time(deadline)
+        _, doc = inspect_project_file(root, relative)
+        if doc is None:
+            continue
+        try:
+            text = read_no_follow(doc)
+        except TimeoutError:
+            raise
+        except (OSError, UnicodeError, RuntimeError, ValueError):
+            continue
+        title = ""
+        for line, fenced in markdown_fences(text.splitlines()):
+            check_time(deadline)
+            if fenced:
+                continue
+            if heading := HEADING.fullmatch(line):
+                title = heading[1]
+            masked = CODE_SPAN.sub(lambda match: " " * len(match.group(0)), line)
+            for match in MD_LINK.finditer(masked):
+                raw = match.group(1).strip()
+                target = raw[1:raw.find(">")].strip() if raw.startswith("<") and ">" in raw else (raw.split(None, 1)[0] if raw else "")
+                if not target or target.startswith("//") or LINK_SCHEME.match(target):
+                    continue
+                path_part = target.partition("#")[0].partition("?")[0]
+                if not path_part or (relative, title, target) in seen:
+                    continue
+                if (status := link_exists(root, doc, path_part)) != "ok":
+                    seen.add((relative, title, target))
+                    broken.append((relative, title, f"{target}（{'越出项目根' if status == 'outside' else '文件不存在'}）"))
+    return broken
+
+
+def open_pending_items(entries, deadline):
+    """List core judgment cards whose 待收口 field is not 无, with item counts."""
+    pending = []
+    for name, _, section in entries:
+        check_time(deadline)
+        opened = [item for item in parse_section_fields(section)[1].get("待收口", ()) if item not in ("无", "无。")]
+        if opened:
+            pending.append(f"{name}（{len(opened)} 条）")
+    return pending
+
+
+def large_outside_markdown(root, deadline, *, top=None):
+    """List tracked .md files > 8192 bytes outside AGENTS.md, docs/, and excluded directories."""
+    root = Path(root).resolve()
+    if (git_root(root, deadline) if top is None else top) is None:
+        return []
+    found = []
+    for name in tracked_files(root, deadline):
+        check_time(deadline)
+        parts = name.split("/")
+        if not name.endswith(".md") or name == "AGENTS.md" or parts[0] == "docs" or not OUTSIDE_DOC_EXCLUDED.isdisjoint(parts[:-1]):
+            continue
+        status, path = inspect_project_file(root, name)
+        if status != "ok":
+            continue
+        try:
+            if (size := path.stat().st_size) > LARGE_DOC_BYTES:
+                found.append((size, name))
+        except OSError:
+            pass
+    return [f"{size} 字节  {name}" for size, name in sorted(found, key=lambda item: (-item[0], item[1]))]
 
 
 def similar_modules(root, deadline):
@@ -393,10 +639,8 @@ def similar_modules(root, deadline):
     groups = defaultdict(list)
     for name in sorted(set(git_text(root, deadline, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0"))):
         check_time(deadline)
-        if code_file(name):
-            _, path = inspect_project_file(root, name)
-            if path is not None:
-                groups[path.name].append(path)
+        if code_file(name) and (path := inspect_project_file(root, name)[1]) is not None:
+            groups[path.name].append(path)
     matches = []
     for paths in groups.values():
         check_time(deadline)
@@ -406,10 +650,8 @@ def similar_modules(root, deadline):
         for path in paths:
             check_time(deadline)
             try:
-                counts = Counter(
-                    stripped for line in read_no_follow(path).splitlines()
-                    if (stripped := line.strip()) and any(char.isalnum() for char in stripped)
-                )
+                counts = Counter(s for line in read_no_follow(path).splitlines()
+                                 if (s := line.strip()) and any(c.isalnum() for c in s))
             except (OSError, UnicodeError):
                 continue
             if sum(counts.values()) >= SIMILAR_MIN_SHARED:
@@ -419,8 +661,7 @@ def similar_modules(root, deadline):
             if left.parent.is_relative_to(right.parent) or right.parent.is_relative_to(left.parent):
                 continue
             shared = sum((lines[left] & lines[right]).values())
-            total = sum(lines[left].values()) + sum(lines[right].values())
-            if shared >= SIMILAR_MIN_SHARED and 5 * shared >= 2 * total:
+            if shared >= SIMILAR_MIN_SHARED and 5 * shared >= 2 * (sum(lines[left].values()) + sum(lines[right].values())):
                 matches.append(f"{left.relative_to(root)} ↔ {right.relative_to(root)}")
     return matches
 
@@ -438,22 +679,21 @@ def citation_line(reference):
 
 def reminder(cwd, root, task_root):
     deadline = time.monotonic() + TIME_BUDGET
-    # A linked code worktree can use Tasks stored in the main worktree.
     worktree = git_root(cwd, deadline)
     if worktree is not None and not root.is_relative_to(worktree):
         root = worktree
-    cards, drift, invalid_docs, *_ = document_checks(root, deadline)
-    archived = recent_archives(task_root, deadline)
+    root = Path(root).resolve()
+    top = worktree if worktree is not None and root.is_relative_to(worktree) else None
+    cards, drift, invalid_docs, *_, head = document_checks(root, deadline, top=top)
+    same = Path(task_root).resolve() == root
+    archived = recent_archives(task_root, deadline, top=top if same else None, head=head if same else None)
     lines = []
     if cards:
-        lines.append(f"[harness] 待核卡(共 {len(cards)} 张):"
-                     + ";".join(shown(card_line(card)) for card in cards[:LIST_LIMIT]))
+        lines.append(f"[harness] 待核卡(共 {len(cards)} 张):" + ";".join(shown(card_line(c)) for c in cards[:LIST_LIMIT]))
     if drift:
-        lines.append(f"[harness] 点名了改过文件的文档(共 {len(drift)} 条):"
-                     + ";".join(shown(citation_line(ref)) for ref in drift[:LIST_LIMIT]))
+        lines.append(f"[harness] 点名了改过文件的文档(共 {len(drift)} 条):" + ";".join(shown(citation_line(r)) for r in drift[:LIST_LIMIT]))
     if invalid_docs:
-        lines.append(f"[harness] 文档核对无效(共 {len(invalid_docs)} 份):"
-                     + ";".join(shown(doc) for doc in invalid_docs[:LIST_LIMIT]))
+        lines.append(f"[harness] 文档核对无效(共 {len(invalid_docs)} 份):" + ";".join(shown(d) for d in invalid_docs[:LIST_LIMIT]))
     if archived >= ARCHIVE_THRESHOLD:
         lines.append(f"[harness] 该跑文档 lint:上次 lint 以来新归档 {archived} 个 Task;归档后派一个代理照 "
                      "docs/rules/harness.md「文档 lint」跑一轮,先跑 python3 .claude/hooks/doc_sync.py lint。")
@@ -463,21 +703,26 @@ def reminder(cwd, root, task_root):
 
 def lint(root):
     deadline = time.monotonic() + LINT_BUDGET
-    cards, drift, invalid_docs, documents, doc_bases, sizes, entries, unreadable = document_checks(root, deadline)
+    root = Path(root).resolve()
+    top = git_root(root, deadline)
+    cards, drift, invalid_docs, documents, doc_bases, sizes, entries, unreadable, head = document_checks(root, deadline, top=top)
     missing = missing_citations(root, deadline, documents, doc_bases)
     shape, orphans = table_issues(root, entries=entries, deadline=deadline)
-    absent = [(CORE_TABLE, name, path) for name, refs, _ in entries for path in dict(refs)
-              if missing_file(root, path)]
+    absent = [(CORE_TABLE, name, path) for name, refs, _ in entries for path in dict(refs) if missing_file(root, path)]
     groups = (
         ("待核卡", map(card_line, cards)),
         ("文档漂移", map(citation_line, drift)),
         ("文档核对无效", invalid_docs),
         ("找不到的路径", map(citation_line, [*absent, *missing])),
         ("读不了的文档", unreadable),
+        ("断开的链接", map(citation_line, broken_links(root, deadline))),
         ("判断表形状", (f"{name}: {' / '.join(issues)}" for name, issues in shape)),
+        ("未清待收口", open_pending_items(entries, deadline)),
         ("孤儿详情", (f"{path}: {reason}" for path, reason in orphans)),
         ("兄弟目录同名相似模块", similar_modules(root, deadline)),
         ("文档字节", (f"{size} 字节  {path}" for path, size in sizes.items())),
+        ("较上次 lint", lint_trend(root, deadline, top=top, head=head)),
+        ("docs 外的大 Markdown", large_outside_markdown(root, deadline, top=top)),
     )
     output = []
     for heading, items in groups:
