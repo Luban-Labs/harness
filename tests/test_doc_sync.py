@@ -1,7 +1,10 @@
 """Exercise document checks against real commit history and the public Stop hook."""
 
+from contextlib import redirect_stdout
+import io
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from unittest import mock
@@ -39,6 +42,7 @@ class DocSyncTest(HookCase):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+        return path
 
     def commit(self, title):
         self.git("add", "-A")
@@ -71,6 +75,148 @@ class DocSyncTest(HookCase):
         self.write(TABLE, card("未更新卡", checked=f"- 核对: `{code_commit[:8]}`")
                    + card("已经更新卡", extra="已改"))
         self.assertNotIn("待核卡", self.stop())
+
+    def test_invalid_checks_force_review_and_still_track_changes_since_the_card_edit(self):
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.commit("initial")
+        self.git("branch", "side")
+        self.git("switch", "-q", "side")
+        self.write("side.txt", "squashed history\n")
+        side = self.commit("side-only commit")
+        self.git("switch", "-q", "-")
+        stamps = {"找不到对象": "0" * 40, "分支外对象": side, "手误": "typo"}
+        self.write(TABLE, "".join(card(name, checked=f"- 核对: `{stamp}`") for name, stamp in stamps.items()))
+        self.commit("review table")
+        self.assertIn("待核卡(共 3 张)", self.stop())
+        for result in (self.stop(), self.lint().stdout):
+            for name in stamps:
+                self.assertIn(f"{name}（核对无效）", result)
+            self.assertNotIn("← src/decision.py", result)
+
+        self.write("src/decision.py", "def decide(): return 2\n")
+        verified = self.commit("change implementation")
+        for result in (self.stop(), self.lint().stdout):
+            for name in stamps:
+                self.assertIn(f"{name}（核对无效） ← src/decision.py", result)
+
+        self.write(TABLE, "".join(card(name, checked=f"- 核对: `{verified[:8]}`") for name in stamps))
+        self.assertNotIn("待核卡", self.stop())
+
+    def test_non_utf8_document_is_reported_without_hiding_other_drift(self):
+        self.write("docs/good.md", "# Good\n`src/decision.py`\n")
+        self.write("docs/bad.md", "# Initially readable\n").write_bytes(b"\xff\xfe")
+        self.write(TABLE, "# Initially readable\n").write_bytes(b"\xff\xfe")
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.commit("initial")
+        self.write("src/decision.py", "def decide(): return 2\n")
+        self.commit("change referenced file")
+        self.assertIn("docs/good.md「Good」 → src/decision.py", self.stop())
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn(f"读不了的文档（2）\n  docs/bad.md\n  {TABLE}", result.stdout)
+        self.assertIn("docs/good.md「Good」 → src/decision.py", result.stdout)
+
+    def test_read_and_stat_failures_are_isolated_per_document(self):
+        self.write("docs/good.md", "# Good\n`src/decision.py`\n")
+        failed_read = self.write("docs/failed-read.md", "# Failed read\n")
+        failed_stat = self.write("docs/failed-stat.md", "# Failed stat\n")
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.commit("initial")
+        self.write("src/decision.py", "def decide(): return 2\n")
+        self.commit("change referenced file")
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            read, stat = doc_sync.read_no_follow, Path.stat
+
+            def read_document(path):
+                if path == failed_read:
+                    raise PermissionError("failed read")
+                return read(path)
+
+            def stat_path(path, *args, **kwargs):
+                if path == failed_stat:
+                    raise OSError("failed stat")
+                return stat(path, *args, **kwargs)
+
+            output = io.StringIO()
+            with mock.patch.object(doc_sync, "read_no_follow", side_effect=read_document), \
+                 mock.patch.object(Path, "stat", stat_path), redirect_stdout(output):
+                doc_sync.lint(self.root)
+            self.assertIn("读不了的文档（2）\n  docs/failed-read.md\n  docs/failed-stat.md", output.getvalue())
+            self.assertIn("docs/good.md「Good」 → src/decision.py", output.getvalue())
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_card_table_ignores_symlinked_parent_directories(self):
+        self.write("src/decision.py", "def decide(): return 1\n")
+        first = self.commit("initial")
+        self.write("src/decision.py", "def decide(): return 2\n")
+        self.commit("change implementation")
+        text = card("链接后面的卡", checked=f"- 核对: `{first}`")
+        outside = self.root.parent / "outside-docs"
+        (outside / "rules").mkdir(parents=True)
+        (outside / "rules/core-judgments.md").write_text(text, encoding="utf-8")
+        docs = self.root / "docs"
+        docs.symlink_to(outside, target_is_directory=True)
+        self.assertNotIn("链接后面的卡", self.stop())
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertNotIn("链接后面的卡", result.stdout)
+
+        docs.unlink()
+        docs.mkdir()
+        inner = self.root / "inner-rules"
+        inner.mkdir()
+        (inner / "core-judgments.md").write_text(text, encoding="utf-8")
+        (docs / "rules").symlink_to(inner, target_is_directory=True)
+        self.assertNotIn("链接后面的卡", self.stop())
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertNotIn("链接后面的卡", result.stdout)
+
+    def test_bad_citation_resolutions_keep_other_citations_in_the_same_document(self):
+        self.write("docs/design.md", "# Design\n`loop.py` `unreadable.py` `malformed.py` `src/decision.py`\n")
+        (self.root / "loop.py").symlink_to("loop.py")
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.commit("initial")
+        self.write("src/decision.py", "def decide(): return 2\n")
+        self.commit("change referenced file")
+        self.assertIn("docs/design.md「Design」 → src/decision.py", self.stop())
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            resolve = Path.resolve
+            errors = {"loop.py": RuntimeError, "unreadable.py": OSError, "malformed.py": ValueError}
+
+            def resolve_path(path, *args, **kwargs):
+                if path.name in errors:
+                    raise errors[path.name](path.name)
+                return resolve(path, *args, **kwargs)
+
+            output = io.StringIO()
+            with mock.patch.object(Path, "resolve", resolve_path), redirect_stdout(output):
+                doc_sync.lint(self.root)
+            self.assertIn("docs/design.md「Design」 → src/decision.py", output.getvalue())
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_partial_citation_cannot_follow_a_tracked_parent_symlink_outside_the_project(self):
+        self.write("docs/design.md", "# Design\n`external.py` `src/decision.py`\n")
+        external = self.write("lib/sub/external.py", "decision = 1\n")
+        self.write("src/decision.py", "decision = 1\n")
+        self.commit("initial")
+        external.write_text("decision = 2\n", encoding="utf-8")
+        self.write("src/decision.py", "decision = 2\n")
+        self.commit("change both files")
+        outside = self.root.parent / "external"
+        external.parent.rename(outside)
+        external.parent.symlink_to(outside, target_is_directory=True)
+        stop = self.stop()
+        self.assertIn("docs/design.md「Design」 → src/decision.py", stop)
+        self.assertNotIn("lib/sub/external.py", stop)
 
     def test_a_card_deletion_is_a_section_change_and_reverted_code_still_counts(self):
         self.write(TABLE, card("有删减的卡", extra="待删字") + card("无改动的卡"))

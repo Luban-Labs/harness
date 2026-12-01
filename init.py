@@ -20,6 +20,7 @@ import filecmp
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,32 @@ CORE_JUDGMENTS = "docs/rules/core-judgments.md"
 CORE_MARKER = "<!-- 以上是空表"
 ARCHITECTURE = "docs/rules/architecture.md"
 ARCHITECTURE_MARKER = "<!-- 空总图到此为止 -->"
+
+
+def fixed_routing_table():
+    """Extract the fixed harness routes from the installation template."""
+    lines = (HARNESS / "templates/AGENTS.md").read_text(encoding="utf-8").splitlines()
+    heading = next((i for i, line in enumerate(lines)
+                    if re.fullmatch(r"#{1,6}\s+路由表\s*", line)), None)
+    if heading is None:
+        raise ValueError("templates/AGENTS.md 缺少路由表")
+    table = []
+    for line in lines[heading + 1:]:
+        if not line.strip() and not table:
+            continue
+        if not line.startswith("|"):
+            if table:
+                break
+            continue
+        if "[示例：" not in line and "[占位：" not in line:
+            table.append(line)
+    if len(table) < 3 or "docs/rules/harness.md" not in "\n".join(table):
+        raise ValueError("templates/AGENTS.md 的固定路由行不完整")
+    return lines[heading] + "\n\n" + "\n".join(table) + "\n"
+
+
+def route_cells(row):
+    return [cell.strip() for cell in row.strip().strip("|").split("|")]
 
 
 def empty_core_judgments():
@@ -251,10 +278,13 @@ def build_plan(target, with_skill):
     if agents.is_symlink() or (agents.exists() and not agents.is_file()):
         p.conflicts.append("AGENTS.md 类型不对")
     elif agents.exists():
-        p.kept.append("AGENTS.md(保留你的;路由表里要有一行「开始做或收一个 Task → docs/rules/harness.md」,"
-                      "一行「设计前梳理整体 → docs/rules/architecture.md」,"
-                      "一行「改动会改变已有事实 → docs/rules/harness.md「改动的影响面」」,"
-                      "一行「新写或改一个判断、业务数、限制或保护 → docs/rules/core-judgments.md」,照 templates/AGENTS.md 抄)")
+        try:
+            rows = [line for line in fixed_routing_table().splitlines() if line.startswith("|")][2:]
+        except (OSError, ValueError) as exc:
+            p.conflicts.append(f"无法从 templates/AGENTS.md 读取固定路由表: {exc}")
+        else:
+            routes = "」、一行「".join(" → ".join(route_cells(row)) for row in rows)
+            p.kept.append(f"AGENTS.md(保留你的;路由表里要有一行「{routes}」,照 templates/AGENTS.md 抄)")
     else:
         p.copy(HARNESS / "templates" / "AGENTS.md", "AGENTS.md")
     p.link("CLAUDE.md", "AGENTS.md")

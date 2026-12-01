@@ -133,6 +133,22 @@ class SpecTemplateTest(HookCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(spec.read_text(encoding="utf-8"), original + "\n## 进展\n")
 
+    def test_new_task_rejects_an_existing_unsupported_status_without_rewriting(self):
+        folder = self.root / ".scratch/matt"
+        folder.mkdir()
+        spec = folder / "spec.md"
+        for status in ("Status: needs-triage", "Status：draft", "Status:"):
+            with self.subTest(status=status):
+                original = f"{status}\r\n\r\n# Matt spec\r\n\r\n正文  ".encode()
+                spec.write_bytes(original)
+                before = spec.stat()
+                result = self.command("--new-task", "matt")
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                for option in ("Status", "ready-for-agent", "in-progress", "done"):
+                    self.assertIn(option, result.stderr)
+                self.assertEqual(spec.read_bytes(), original)
+                self.assertEqual((spec.stat().st_ino, spec.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
     def test_creates_spec_in_existing_task_directory_with_issues(self):
         (self.root / ".scratch/issues-only/issues").mkdir(parents=True)
         self.assertTrue(self.create("issues-only").is_file())

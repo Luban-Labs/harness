@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 
@@ -64,12 +65,11 @@ def resolve_root(cwd):
 
     cwd = Path(cwd).resolve()
     scan_root, _ = project_roots(cwd)
-    if scan_root is not None and not (scan_root / ".scratch").is_symlink() and (
-        (scan_root / CORE_TABLE).exists() or not any((p / CORE_TABLE).exists() for p in (cwd, *cwd.parents))
-    ):
+    if (scan_root is not None and not (scan_root / ".scratch").is_symlink()
+            and inspect_project_file(scan_root, CORE_TABLE)[0] in ("ok", "error")):
         return scan_root
     for parent in (cwd, *cwd.parents):
-        if (parent / CORE_TABLE).exists():
+        if inspect_project_file(parent, CORE_TABLE)[0] in ("ok", "error"):
             return parent
     return scan_root or cwd
 
@@ -153,32 +153,48 @@ def has_forbidden_date(section):
     return DATE_RE.search(scrubbed) is not None
 
 
+def resolve_project_path(root, path):
+    """Resolve a path inside the project, distinguishing an escape from a resolution failure."""
+    try:
+        resolved = path.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return "error", None
+    return ("ok", resolved) if resolved.is_relative_to(root) else ("outside", None)
+
+
+def inspect_project_file(root, relative):
+    """Identify an ordinary project file without following symlinks in any component."""
+    relative = Path(relative)
+    if relative.is_absolute() or ".." in relative.parts:
+        return "outside", None
+    if not relative.parts:
+        return "missing", None
+    current = root
+    try:
+        for index, part in enumerate(relative.parts):
+            current = current / part
+            mode = current.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                return "symlink", None
+            expected = stat.S_ISREG if index == len(relative.parts) - 1 else stat.S_ISDIR
+            if not expected(mode):
+                return "missing", None
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None
+    except OSError:
+        return "error", None
+    return resolve_project_path(root, current)
+
+
 def inspect_detail_file(root, name):
     """Verify docs/judgments/<name>.md has no symlink component and stays within resolved project root."""
     if not name or name in (".", "..") or ".." in name or any(ch in name for ch in "/\\\x00\r\n"):
         return "bad_name", f"概念名含非法路径字符,不能链接详情: {name}", None
-    resolved_root, expected = Path(root).resolve(), f"{DETAIL_DIR}/{name}.md"
-    current = resolved_root
-    try:
-        for part in Path(DETAIL_DIR).parts:
-            current = current / part
-            if current.is_symlink():
-                return "symlink", f"详情路径不许为符号链接: {expected}", None
-            if not current.is_dir():
-                return "missing", f"详情文件不存在: {expected}", None
-        detail_file = current / f"{name}.md"
-        if detail_file.is_symlink():
-            return "symlink", f"详情路径不许为符号链接: {expected}", None
-        if not detail_file.is_file():
-            return "missing", f"详情文件不存在: {expected}", None
-        detail_dir_real, file_real = current.resolve(), detail_file.resolve()
-        if (not detail_dir_real.is_relative_to(resolved_root)
-                or not file_real.is_relative_to(resolved_root)
-                or file_real.parent != detail_dir_real):
-            return "outside", f"详情文件越出项目根: {expected}", None
-    except (OSError, RuntimeError, ValueError):
-        return "error", f"详情文件不可读: {expected}", None
-    return "ok", "", detail_file
+    expected = f"{DETAIL_DIR}/{name}.md"
+    status, detail_file = inspect_project_file(Path(root).resolve(), expected)
+    problems = {"symlink": "详情路径不许为符号链接", "missing": "详情文件不存在",
+                "outside": "详情文件越出项目根", "error": "详情文件不可读"}
+    return status, f"{problems[status]}: {expected}" if status != "ok" else "", detail_file
 
 
 def read_no_follow(path):
@@ -242,13 +258,15 @@ def section_issues(name, section, root, deadline=None):
 
 def _check_entry_path(path, resolved_root, kind, linked):
     rel = path.relative_to(resolved_root).as_posix()
-    if path.is_symlink():
-        return (rel, "详情路径不许为符号链接"), False
     try:
-        inside = path.resolve().is_relative_to(resolved_root)
-    except (OSError, RuntimeError, ValueError):
+        if path.is_symlink():
+            return (rel, "详情路径不许为符号链接"), False
+    except OSError:
         return (rel, f"详情{kind}不可读"), False
-    if not inside:
+    status, _ = resolve_project_path(resolved_root, path)
+    if status == "error":
+        return (rel, f"详情{kind}不可读"), False
+    if status == "outside":
         return (rel, f"详情{kind}越出项目根"), False
     if kind == "文件" and rel not in linked:
         return (rel, "孤儿详情文件,没有节的「详情」指向它"), False
@@ -268,10 +286,13 @@ def orphan_details(root, linked, deadline=None):
             return []
         if not current.is_dir():
             return [(DETAIL_DIR, "详情目录不是普通目录")]
-        if not current.resolve().is_relative_to(resolved_root):
-            return [(DETAIL_DIR, "详情目录越出项目根")]
-    except (OSError, RuntimeError, ValueError):
+    except OSError:
         return [(DETAIL_DIR, "详情目录不可读")]
+    status, _ = resolve_project_path(resolved_root, current)
+    if status == "error":
+        return [(DETAIL_DIR, "详情目录不可读")]
+    if status == "outside":
+        return [(DETAIL_DIR, "详情目录越出项目根")]
     orphans = []
     for folder, dirs, files in os.walk(current, topdown=True, followlinks=False):
         check_time(deadline)
@@ -362,8 +383,8 @@ def reminder(payload, cwd, root):
     if hit is None:
         return None
     worktree, edited_root, target_rel = hit
-    table_file = worktree / target_rel
-    if table_file.is_symlink() or not table_file.is_file():
+    _, table_file = inspect_project_file(worktree, target_rel)
+    if table_file is None:
         return None
     try:
         disk_text = read_no_follow(table_file)
@@ -405,8 +426,10 @@ def load_table(root):
     """Read and parse core-judgments.md for CLI commands; raise ValueError on missing/unreadable file."""
     from session_start import CORE_TABLE, core_judgment_entries
 
-    path = root / CORE_TABLE
-    if path.is_symlink() or not path.is_file():
+    status, path = inspect_project_file(root, CORE_TABLE)
+    if status == "error":
+        raise ValueError(f"无法读取 {CORE_TABLE}")
+    if path is None:
         raise ValueError(f"找不到核心判断表: {CORE_TABLE}")
     try:
         text = read_no_follow(path)

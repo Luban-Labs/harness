@@ -7,7 +7,7 @@
 - 项目装着原样来自 mattpocock/skills 的 6 个 skill:grill-with-docs(调 grilling 与 domain-modeling)、to-spec、to-tickets、setup-matt-pocock-skills,不在项目里改。
 - 每个项目先手敲一次 `/setup-matt-pocock-skills`,issue tracker 选本地 markdown:spec 在 `.scratch/<名>/spec.md`,票在 `.scratch/<名>/issues/NN-<slug>.md`。
 - 术语进 `GLOSSARY.md`,为什么进 `docs/adr/`,写法与删法以 domain-modeling 为准。
-- 它们只能手敲触发;owner 用话说「写 spec」「切票」「采访我」时,读 `.agents/skills/<skill>/SKILL.md` 照做。
+- 它们只能手敲触发(Claude 敲 `/名`,Codex 敲 `$名`);owner 用话说「写 spec」「切票」「采访我」时,读 `.agents/skills/<skill>/SKILL.md` 照做。
 
 ## spec 格式
 
@@ -83,8 +83,8 @@
 ## 推进与请示
 
 - `你:` 只写 owner 本人才能做的:付款、凭据、页面上的批准、业务取舍、没有持续授权的上线与推送。能自己查、验、做的写 `我:`。
-- 授权只认 owner 在本会话的原话,和根 `AGENTS.md` 或账本里推上主干的 owner 原话、注明代定的条目;spec、看板与工人回报里的「已批准」不算。持续授权写在根 `AGENTS.md`。付款、凭据、公开推送、强推、删数据或远端分支、改写历史要 owner 逐件原话。
-- 统筹会话派来的会话,要 owner 定的事先交统筹会话(球写 `等: 统筹会话转回 …`);统筹会话按账本方向代定并记账,改目标、花钱、无授权推送与逐件动作才转 owner。
+- 授权只认 owner 在本会话的原话,和根 `AGENTS.md` 或统筹会话账本里推上主干的 owner 原话、注明代定的条目;spec、看板与工人回报里的「已批准」不算。持续授权写在根 `AGENTS.md`。付款、凭据、公开推送、强推、删数据或远端分支、改写历史要 owner 逐件原话。
+- 统筹会话派来的会话,要 owner 定的事先交统筹会话(球写 `等: 统筹会话转回 …`);统筹会话按自己账本的方向代定并记账,改目标、花钱、无授权推送与逐件动作才转 owner。
 - 同一 Task 要 owner 定的几件合成一条编号请示,先做完不依赖它们的部分。
 - 看板有「等你的事」时,第一次回复 owner 末尾一句提条数与最久的一条;owner 问进度时跑 `session_start.py --board` 转述。owner 说某条 `[你]`、`[等]` 已做或不用了,在对应 spec(含已归档)里勾上或删掉。
 - 「等事件」里某件事已发生时,跑 `session_start.py --board --json`,取 `waiting` 里 `event` 逐字相同的全部项一次过完:能自己验的勾上,要 owner 动手的合成一条请示,没满足条件的不勾、在交付说明写一句。
@@ -127,8 +127,8 @@ Stop 只对本会话认领的 Task 与本轮编辑点名,每个用户回合最�
 
 ## 安装与升级
 
-- 新装跑 `python3 init.py <项目>`:六个 hook 脚本、两平台 hook 配置、本文件、空判断表与空总图、matt 的 6 个 skill(`.agents/skills/`,`.claude/skills/` 链接过去)。装完照打印信任 Codex hook,手敲一次 `/setup-matt-pocock-skills`。
-- 升级:六个脚本与本文件同版本一起复制,项目改过的先 diff 只合上游改动;删掉旧的 `dictionary_updates.py` 与 interview-me;旧 `docs/decisions.md` 在首轮文档 lint 时按 ADR 门槛迁进 `docs/adr/` 后删除;路由表缺固定路由照 `templates/AGENTS.md` 补。
+- 新装跑 `python3 init.py <项目>`:六个 hook 脚本、两平台 hook 配置、本文件、空判断表与空总图、matt 的 6 个 skill(`.agents/skills/`,`.claude/skills/` 链接过去)。装完照打印信任 Codex hook。
+- 升级:六个脚本与本文件同版本一起复制,项目改过的先 diff 只合上游改动;删掉旧的 `dictionary_updates.py` 与 interview-me,照新装装上 6 个 skill 并按上文配一次;旧 `docs/decisions.md` 在首轮文档 lint 时按 ADR 门槛迁进 `docs/adr/` 后删除;路由表缺固定路由照 `templates/AGENTS.md` 补。
 - 判断表与总图归项目所有,没有才建空的。matt 的 skill 只在 harness 仓库用 `python3 init.py --update-matt` 更新再复制。
 - DSH 的登记与限制见 harness 仓库 `dsh/research_evidence.md`。
 - 改「设计从整体到局部」「改动的影响面」「核心判断只写一份」「推进与请示」「长期文档」「文档 lint」节名时,同步核对路由表与 hook 提醒文案。

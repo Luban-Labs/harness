@@ -87,6 +87,21 @@ class InitProjectTest(unittest.TestCase):
             self.assertIn("「改动的影响面」", r.stdout)
             self.assertIn("设计前梳理整体 → docs/rules/architecture.md", r.stdout)
 
+    def test_existing_agents_notice_includes_the_templates_fixed_routes(self):
+        with tempfile.TemporaryDirectory() as d:
+            agents = Path(d) / "AGENTS.md"
+            agents.write_bytes(b"# Owner rules\n")
+            result = run(d)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            template = (ROOT / "templates/AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("docs/rules/harness.md「长期文档」", result.stdout)
+            for row in template.splitlines():
+                if row.startswith("| ") and "docs/rules/" in row:
+                    cells = [part.strip() for part in row.strip("|").split("|")]
+                    self.assertIn(" → ".join(cells), result.stdout)
+            self.assertNotIn("[示例：", result.stdout)
+            self.assertEqual(agents.read_bytes(), b"# Owner rules\n")
+
     def test_conflict_refuses_before_writing_anything(self):
         with tempfile.TemporaryDirectory() as d:
             t = Path(d)

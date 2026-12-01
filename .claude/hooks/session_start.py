@@ -18,7 +18,7 @@ ACTIVE_LIMIT = 10
 OWNER_LIMIT = 8
 MISSING_CONCEPT_LIMIT = 3
 ARCHIVE_LIMIT = 1000
-STATUS = {"ready-for-agent", "in-progress", "done"}
+STATUS = ("ready-for-agent", "in-progress", "done")
 STATUS_LINE = re.compile(r"Status[：:]\s*(.*)")
 HEADER = re.compile(r"^([^:#：]+)[：:]\s*(.*)$")
 CHECK = re.compile(r"^\s*-\s*\[([ xX])\]\s*\[(我|你|等)\]\s*(.*)$")
@@ -184,18 +184,26 @@ def spec_header(lines, start, *, strict=True, allowed=None):
     return fields, body
 
 
+def spec_status(first_line):
+    """Return a supported first-line Status, or None when there is no Status header."""
+    match = STATUS_LINE.fullmatch(first_line)
+    if match is None:
+        return None
+    status = match.group(1).strip()
+    if status not in STATUS:
+        raise ValueError(f"首行 Status 值 {status!r} 无效，请改成 {'、'.join(STATUS)} 之一")
+    return status
+
+
 def read_task(spec, root):
     """Parse one Task. A bad spec raises so callers skip only that Task."""
     spec = Path(spec)
     if spec.is_symlink() or not spec.is_file():
         raise ValueError("invalid spec")
     lines = spec.read_text(encoding="utf-8").splitlines()
-    first = STATUS_LINE.fullmatch(lines[0]) if lines else None
-    if first is None:
+    status = spec_status(lines[0]) if lines else None
+    if status is None:
         raise ValueError("missing Status")
-    status = first.group(1).strip()
-    if status not in STATUS:
-        raise ValueError("invalid Status")
     fields, body = spec_header(lines, 1)
     scope_value = scope = None
     if "Scope" in fields:
@@ -691,7 +699,7 @@ def supplement_spec(content):
     lines = content.splitlines(keepends=True)
     plain = [line.rstrip("\r\n") for line in lines]
     newline = "\r\n" if "\r\n" in content else "\n"
-    has_status = bool(plain and STATUS_LINE.fullmatch(plain[0]))
+    has_status = bool(plain and spec_status(plain[0]))
     first = int(has_status)
     fields, body = spec_header(plain, first, strict=False, allowed=None if has_status else TASK_HEADERS)
     prefix = "" if has_status else TASK_STATUS + newline

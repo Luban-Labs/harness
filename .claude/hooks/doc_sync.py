@@ -12,7 +12,8 @@ import time
 sys.dont_write_bytecode = True
 
 from judgment_twins import code_file
-from judgments import checked_commit, parse_section_fields, read_no_follow, resolve_root, table_issues
+from judgments import (checked_commit, inspect_project_file, parse_section_fields, read_no_follow,
+                       resolve_project_path, resolve_root, table_issues)
 from session_start import CORE_TABLE, archived_tasks, core_judgment_entries, markdown_fences
 from stop_evidence import git, git_root, shown
 
@@ -90,19 +91,22 @@ def implicit_checks(root, deadline, history, names):
 
 
 def card_references(root, deadline, head, entries, table_history):
-    """Pair each card's cited files with its explicit or implicit check commit."""
-    cards = [(name, {path for path, _ in implementations},
-              checked_commit(parse_section_fields(section)[0].get("核对", "")))
-             for name, implementations, section in entries if implementations]
-    implicit = implicit_checks(root, deadline, table_history,
-                               {name for name, _, stamp in cards if not stamp})
+    """Pair cited files with a check commit and flag any unusable explicit check."""
+    cards = []
+    for name, implementations, section in entries:
+        fields = parse_section_fields(section)[0]
+        if implementations or "核对" in fields:
+            cards.append((name, {path for path, _ in implementations},
+                          checked_commit(fields.get("核对", "")), "核对" in fields))
     explicit = {}
-    for stamp in sorted({stamp for _, _, stamp in cards if stamp}):
+    for stamp in sorted({stamp for _, _, stamp, _ in cards if stamp and head}):
         base = (git(root, deadline, "rev-parse", "--verify", f"{stamp}^{{commit}}") or "").strip()
         if base and (base == head or git(root, deadline, "merge-base", "--is-ancestor", base, head) is not None):
             explicit[stamp] = base
-    return [(name, paths, explicit.get(stamp) if stamp else implicit.get(name))
-            for name, paths, stamp in cards]
+    implicit = implicit_checks(root, deadline, table_history,
+                               {name for name, paths, stamp, _ in cards if paths and stamp not in explicit})
+    return [(name, paths, explicit.get(stamp, implicit.get(name)), declared and stamp not in explicit)
+            for name, paths, stamp, declared in cards]
 
 
 def changed_since(root, deadline, head, references):
@@ -121,13 +125,13 @@ def tracked_files(root, deadline):
     return {name for name in git_text(root, deadline, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0") if name}
 
 
-def cited_paths(root, document, deadline, tracked=frozenset()):
+def cited_paths(root, text, deadline, tracked):
     """Yield unique section/path references from inline Markdown code spans.
 
     A bare or partial path (`judgments.py`, `hooks/judgments.py`) resolves to every tracked file it ends.
     """
     title, seen = "", set()
-    for line, fenced in markdown_fences(read_no_follow(document).splitlines()):
+    for line, fenced in markdown_fences(text.splitlines()):
         check_time(deadline)
         if fenced:
             continue
@@ -139,55 +143,80 @@ def cited_paths(root, document, deadline, tracked=frozenset()):
             if (not token or len(token) > 4096 or not token.isprintable()
                     or any(part in {"", ".", ".."} for part in parts)):
                 continue
-            path = root / token
-            if path.is_dir() or not path.resolve().is_relative_to(root):
+            _, path = resolve_project_path(root, root / token)
+            if path is None:
                 continue
-            plausible = PATH_NAME.fullmatch(token) and (
-                FILE_SUFFIX.fullmatch(path.suffix) or (len(parts) > 1 and (root / parts[0]).is_dir())
-            )
-            if not path.is_file() and ("/" in token or FILE_SUFFIX.fullmatch(path.suffix)):
+            try:
+                if path.is_dir():
+                    continue
+                is_file = path.is_file()
+                file_suffix = FILE_SUFFIX.fullmatch(Path(token).suffix)
+                plausible = PATH_NAME.fullmatch(token) and (
+                    file_suffix or (len(parts) > 1 and (root / parts[0]).is_dir())
+                )
+            except OSError:
+                continue
+            if not is_file and ("/" in token or file_suffix):
                 suffix = "/" + token
                 found = sorted(name for name in tracked if name.endswith(suffix)
-                               and not (root / name).is_symlink() and (root / name).is_file())
+                               and inspect_project_file(root, name)[0] == "ok")
                 if found:
                     for name in found:
                         if (title, name) not in seen:
                             seen.add((title, name))
                             yield title, name
                     continue
-            if (title, token) in seen or not (path.is_file() or plausible):
+            if (title, token) in seen or not (is_file or plausible):
                 continue
             seen.add((title, token))
             yield title, token
 
 
 def document_files(root, deadline):
-    agents = root / "AGENTS.md"
-    if not agents.is_symlink() and agents.is_file():
-        yield agents
+    yield "AGENTS.md"
     docs = root / "docs"
-    if not docs.is_symlink():
-        for folder, dirs, files in os.walk(docs, followlinks=False):
-            check_time(deadline)
-            dirs.sort()
-            for name in sorted(files):
-                path = Path(folder) / name
-                if path.suffix == ".md" and not path.is_symlink() and path.is_file():
-                    yield path
+    try:
+        if docs.is_symlink():
+            return
+    except OSError:
+        return
+    for folder, dirs, files in os.walk(docs, followlinks=False):
+        check_time(deadline)
+        dirs.sort()
+        for name in sorted(files):
+            if name.endswith(".md"):
+                yield (Path(folder) / name).relative_to(root).as_posix()
+
+
+def missing_file(root, path):
+    _, resolved = resolve_project_path(root, root / path)
+    try:
+        return resolved is None or not resolved.is_file()
+    except OSError:
+        return True
 
 
 def document_checks(root, deadline):
     """Collect the same pending cards and document drift for intake and lint."""
-    table = root / CORE_TABLE
-    entries = (core_judgment_entries(root, deadline, text=read_no_follow(table))
-               if not table.is_symlink() and table.is_file() else [])
-    documents, missing, sizes = {}, [], {}
+    entries, documents, missing, sizes, unreadable = [], {}, [], {}, []
     tracked = tracked_files(root, deadline) if git_root(root, deadline) is not None else set()
-    for doc in document_files(root, deadline):
-        relative = doc.relative_to(root).as_posix()
-        sizes[relative] = doc.stat().st_size
-        if relative != CORE_TABLE and not relative.startswith("docs/adr/"):
-            documents[relative] = list(cited_paths(root, doc, deadline, tracked))
+    for relative in document_files(root, deadline):
+        check_time(deadline)
+        status, doc = inspect_project_file(root, relative)
+        if status == "error":
+            unreadable.append(relative)
+        if doc is None:
+            continue
+        try:
+            sizes[relative] = doc.stat().st_size
+            if relative == CORE_TABLE:
+                entries = core_judgment_entries(root, deadline, text=read_no_follow(doc))
+            elif not relative.startswith("docs/adr/"):
+                documents[relative] = list(cited_paths(root, read_no_follow(doc), deadline, tracked))
+        except TimeoutError:
+            raise
+        except (OSError, RuntimeError, ValueError):
+            unreadable.append(relative)
     head = (git(root, deadline, "rev-parse", "--verify", "HEAD") or "").strip()
     history = path_history(root, deadline, head, {CORE_TABLE, *documents})
     latest = {}
@@ -195,23 +224,26 @@ def document_checks(root, deadline):
         for path in paths:
             latest.setdefault(path, commit)
     table_history = [commit for commit, paths in history if CORE_TABLE in paths]
-    card_refs = card_references(root, deadline, head, entries, table_history) if head else []
+    card_refs = card_references(root, deadline, head, entries, table_history)
     changed = changed_since(root, deadline, head, [
-        *((base, paths) for _, paths, base in card_refs),
+        *((base, paths) for _, paths, base, _ in card_refs),
         *((latest.get(doc), {path for _, path in refs}) for doc, refs in documents.items() if refs),
     ])
     drift = []
     for doc, references in documents.items():
         for title, path in references:
             check_time(deadline)
-            if not (root / path).is_file():
+            if missing_file(root, path):
                 missing.append((doc, title, path))
             # Only code drifts a document; a document named by another has its own checks.
             if not path.endswith(".md") and path in changed.get(latest.get(doc), ()):
                 drift.append((doc, title, path))
-    cards = [(name, sorted(touched)) for name, paths, base in card_refs
-             if (touched := paths.intersection(changed.get(base, ())))]
-    return cards, drift, missing, sizes, entries
+    cards = []
+    for name, paths, base, invalid in card_refs:
+        touched = paths.intersection(changed.get(base, ()))
+        if invalid or touched:
+            cards.append((name, sorted(touched), invalid))
+    return cards, drift, missing, sizes, entries, unreadable
 
 
 def recent_archives(root, deadline):
@@ -243,8 +275,8 @@ def similar_modules(root, deadline):
     for name in sorted(set(git_text(root, deadline, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0"))):
         check_time(deadline)
         if code_file(name):
-            path = root / name
-            if not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(root):
+            _, path = inspect_project_file(root, name)
+            if path is not None:
                 groups[path.name].append(path)
     matches = []
     for paths in groups.values():
@@ -256,7 +288,7 @@ def similar_modules(root, deadline):
             check_time(deadline)
             try:
                 lines[path] = Counter(line.strip() for line in read_no_follow(path).splitlines() if line.strip())
-            except UnicodeError:
+            except (OSError, UnicodeError):
                 continue
         for left, right in combinations(lines, 2):
             check_time(deadline)
@@ -269,8 +301,9 @@ def similar_modules(root, deadline):
 
 
 def card_line(card):
-    name, paths = card
-    return f"{name} ← {', '.join(paths)}"
+    name, paths, invalid = card
+    label = f"{name}（核对无效）" if invalid else name
+    return f"{label} ← {', '.join(paths)}" if paths else label
 
 
 def citation_line(reference):
@@ -284,7 +317,7 @@ def reminder(cwd, root, task_root):
     worktree = git_root(cwd, deadline)
     if worktree is not None and not root.is_relative_to(worktree):
         root = worktree
-    cards, drift, _, _, _ = document_checks(root, deadline)
+    cards, drift, _, _, _, _ = document_checks(root, deadline)
     archived = recent_archives(task_root, deadline)
     lines = []
     if cards:
@@ -302,14 +335,15 @@ def reminder(cwd, root, task_root):
 
 def lint(root):
     deadline = time.monotonic() + LINT_BUDGET
-    cards, drift, missing, sizes, entries = document_checks(root, deadline)
+    cards, drift, missing, sizes, entries, unreadable = document_checks(root, deadline)
     shape, orphans = table_issues(root, entries=entries, deadline=deadline)
     absent = [(CORE_TABLE, name, path) for name, refs, _ in entries for path in dict(refs)
-              if not (root / path).is_file()]
+              if missing_file(root, path)]
     groups = (
         ("待核卡", map(card_line, cards)),
         ("文档漂移", map(citation_line, drift)),
         ("找不到的路径", map(citation_line, [*absent, *missing])),
+        ("读不了的文档", unreadable),
         ("判断表形状", (f"{name}: {' / '.join(issues)}" for name, issues in shape)),
         ("孤儿详情", (f"{path}: {reason}" for path, reason in orphans)),
         ("兄弟目录同名相似模块", similar_modules(root, deadline)),
