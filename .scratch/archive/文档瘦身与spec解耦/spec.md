@@ -2,7 +2,6 @@ Status: done
 类型: 功能
 建单: 第 1 条(owner 回「1 做 2 lint」「1 换 2 并」)
 会话: b33e843d-187e-4b6a-955d-17d6968809da
-工作区: /Users/sangba/Downloads/02-代码脚本/工具脚本/harness-wt-doc-slim
 
 # 文档瘦身与spec解耦
 
@@ -79,7 +78,7 @@ Status: done
 - [x] [我] 本仓库按新规矩跑完首轮 lint:`harness.md` ≤15KB 且不复述 hook 判定;`docs/decisions.md` 迁成 `docs/adr/` 后删除;判断表定义改成「是什么」并标核对;`docs/research/` 删除;interview-me 删除。
 - [x] [我] 本仓库装上 matt 的 6 个 skill 并按本地 tracker 配好,Claude 与 Codex 都能发现;按 to-spec 写出的 spec 经 `--new-task` 补齐后能被看板与 Stop 认出。
 - [x] [我] Agy 交叉对抗审一轮,blocking 与 important 修完自验。
-- [ ] [你] 回「合」,我把分支合进 main(本仓库没有持续授权)。
+- [x] [你] 回「合」,我把分支合进 main(本仓库没有持续授权)。
 
 ## 进展
 - 12-01 18:00 done: 建 Task,定方案 | next: 我: 开 worktree,派 T1 给 Agy、T2 给 Claude 子代理
@@ -91,3 +90,4 @@ Status: done
 - 12-01 21:40 done: Agy 终审 1 blocking 6 important 全修(1c5e4ef),295 测试过;收件答 11 张待核卡(739257c);补文档级核对标记派 Codex(hca t1qf) | next: 等: Codex 回包(回看: 回包自动唤醒本会话),之后请 owner 回「合」
 - 12-01 22:00 done: 文档级核对标记(5817250),299 测试过,本仓库 lint 待核与漂移清零(b0b5d8e) | next: 你: 回「合」,我把 doc-slim 合进 main
 - 12-01 22:10 done: 收件:影响面跟改项已做(含记忆),正文补文档核对一条,ADR 0009 已记本 Task 决定;归档 | next: 你: 回「合」,我把 doc-slim 合进 main 并推送
+- 12-01 22:20 done: owner 回「合」,doc-slim 合进 main(11aa220),删两个 worktree | next: 你: 回「推」才推送(origin 是公开仓)
