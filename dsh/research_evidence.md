@@ -120,14 +120,8 @@
 
 启用插件另核：`codex@openai-codex` 的 SessionStart `session-lifecycle-hook.mjs` 只在 `CLAUDE_ENV_FILE` 存在时把 session/transcript/plugin data 写给后续 shell，DSH 桥接不提供它；SessionEnd 同脚本因事件缺失而不能清 broker/jobs；Stop `stop-review-gate-hook.mjs` 读取 `last_assistant_message`，桥接没有该字段，开启 gate 时 review prompt 丢失本轮回答。`prompt-opt` UserPromptSubmit `hook.sh` 的 JSON `additionalContext` 可读；`prompt-level` 切档会写其状态文件，须同时核对插件根替换与状态目录，不能只看输出格式。项目 harness SessionStart 依 `cwd/session_id`，Stop 另依记录与 loop flag；桥接原始 `transcript_path:""`、`stop_hook_active:false` 不满足原 Stop 取证与一次提醒契约。`public-push-guard.sh` 当前**未**列在这 27 条中；若后续重新登记，它要求 CC `permission_mode` 与 `CLAUDE_PROJECT_DIR`，桥接原 payload 没有前者。
 
-`ticket-seller-tools` 的四份 `.claude/hooks/*.py` 与 harness 主树对应文件字节相同；dashboard 三份 `session_start.py/stop_guard.py/stop_evidence.py` 与主树不同且缺 `judgment_twins.py`；当前 worktree 四份脚本有进行中的修改。升级不能从单个文件名推断版本一致，需对照四脚本与项目规则/模板清单；当前 worktree 变更由主线程另出最终 diff 快照。
+## 未验证项
 
-现有 harness 安装与升级契约（`docs/rules/harness.md`「安装与升级」）列出复制 `.claude/hooks/session_start.py`、`stop_guard.py`、`stop_evidence.py`、`judgment_twins.py` 和 `docs/rules/harness.md`；装了 interview-me 的项目再复制 `.agents/skills/interview-me/SKILL.md`、`templates/spec.md`、`references/to-spec.md`、`references/to-tickets.md`。项目改过的文件先 diff 再合；`docs/rules/core-judgments.md` 有则不覆盖；项目 `AGENTS.md` 固定路由需对照 `templates/AGENTS.md`。这是升级候选清单，不是本次已执行升级。
-
-## 影响使用方与未验证项
-
-- `CLAUDE_PROJECT_DIR` 的项目内使用方：`init.py` 安装命令、`migrate_trellis.py` 迁移命令、`docs/rules/harness.md` 安装段、`docs/decisions.md`；被安装的项目 settings 中 SessionStart/Stop 也引用它。Codex 相对路径配置在 `init.py`、迁移逻辑、测试与规则文档另有使用方。
-- 认领/接手前 8 位与看板：`docs/rules/harness.md` 的「开工与认领」、`.claude/hooks/session_start.py` 的 `session_matches/claim_state` 与「接手自」输出、`stop_guard.py` 导入、`tests/test_takeover_board.py` / `test_session_start.py` / `test_stop_proactive.py`。DSH 顶层 `session-<uuid>` 的前 8 位都为 `session-`，不能沿用原前缀作为身份判断或显示。
 - DSH 桥接的 `transcript_path:""` 和 `stop_hook_active:false` 不能满足现有 Stop 取证与循环保护；这些是源码事实，不代表已看到一次完整 DSH 动态转发。CC 的 `projectRoot` 在显式 projectConfigRoot、worktree 切换、非本地/远程运行时的实际值仍需针对目标会话验证；本报告不将其从当前工作目录或 git root 猜出。
 
 ## harness 在 DSH 下的登记与限制(自 docs/rules/harness.md 挪来)
