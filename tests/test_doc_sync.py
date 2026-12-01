@@ -265,6 +265,97 @@ class DocSyncTest(HookCase):
         self.commit("review the document")
         self.assertNotIn("点名了改过文件的文档", self.stop())
 
+    def test_document_check_mutes_drift_until_the_next_cited_code_commit(self):
+        documents = {
+            "AGENTS.md": ("# Rules\n`src/decision.py`\n", "Rules"),
+            "docs/design.md": ("# Design\n\n## Code\n`src/decision.py`\n", "Code"),
+        }
+        for doc, (text, _) in documents.items():
+            self.write(doc, text)
+        self.write("src/decision.py", "decision = 1\n")
+        self.commit("initial")
+        self.write("src/decision.py", "decision = 2\n")
+        checked = self.commit("first code change")
+        for output in (self.stop(), self.lint().stdout):
+            for doc, (_, title) in documents.items():
+                self.assertIn(f"{doc}「{title}」 → src/decision.py", output)
+
+        self.write("AGENTS.md", documents["AGENTS.md"][0] + f"\n<!-- 核对: {checked} -->\n")
+        self.write("docs/design.md", documents["docs/design.md"][0].replace(
+            "## Code\n", f"<!-- 核对: `{checked[:7]}` -->\n\n## Code\n"))
+        self.assertNotIn("点名了改过文件的文档", self.stop())
+        self.assertIn("文档漂移（0）", self.lint().stdout)
+
+        self.write("src/decision.py", "decision = 3\n")
+        self.git("commit", "-qm", "second code change", "--", "src/decision.py")
+        for output in (self.stop(), self.lint().stdout):
+            for doc, (_, title) in documents.items():
+                self.assertIn(f"{doc}「{title}」 → src/decision.py", output)
+
+    def test_newer_document_edit_beats_an_old_check_and_fenced_examples_are_ignored(self):
+        text = "# Design\n`src/decision.py`\n"
+        self.write("docs/design.md", text)
+        self.write("src/decision.py", "decision = 1\n")
+        old = self.commit("initial")
+        self.write("src/decision.py", "decision = 2\n")
+        self.commit("code change")
+        self.write("docs/design.md", text + f"\n<!-- 核对: {old[:8]} -->\n\nUpdated design.\n")
+        self.commit("update design")
+        self.assertNotIn("点名了改过文件的文档", self.stop())
+        self.assertIn("文档漂移（0）", self.lint().stdout)
+
+        self.write("src/decision.py", "decision = 3\n")
+        current = self.commit("another code change")
+        self.write("docs/design.md", text + f"\n```md\n<!-- 核对: `{current}` -->\n```\n")
+        self.assertIn("docs/design.md「Design」 → src/decision.py", self.stop())
+
+    def test_merged_check_that_does_not_include_document_edit_keeps_edit_baseline(self):
+        doc = "docs/design.md"
+        text = "# Design\n`src/decision.py`\n"
+        self.write(doc, text)
+        self.write("src/decision.py", "decision = 1\n")
+        self.commit("initial")
+        self.git("branch", "side")
+        self.write(doc, text + "\nUpdated design.\n")
+        self.commit("update design on main")
+        self.git("switch", "-q", "side")
+        self.write("src/decision.py", "decision = 2\n")
+        checked = self.commit("code change on side")
+        self.git("switch", "-q", "-")
+        self.git("merge", "--no-ff", "-qm", "merge side", "side")
+        self.write(doc, text + f"\nUpdated design.\n\n<!-- 核对: {checked} -->\n")
+        output = self.stop()
+        self.assertIn("docs/design.md「Design」 → src/decision.py", output)
+        self.assertNotIn("文档核对无效", output)
+
+    def test_invalid_document_check_is_reported_even_without_drift_and_keeps_edit_baseline(self):
+        names = ("docs/unknown.md", "docs/side.md", "docs/typo.md")
+        text = "# Design\n`src/decision.py`\n"
+        for doc in names:
+            self.write(doc, text)
+        self.write("src/decision.py", "decision = 1\n")
+        self.commit("initial")
+        self.git("switch", "-qc", "side")
+        self.write("side.txt", "not on HEAD\n")
+        side = self.commit("side only")
+        self.git("switch", "-q", "-")
+        for doc, stamp in zip(names, ("0" * 40, side, "typo")):
+            self.write(doc, text + f"\n<!-- 核对: {stamp} -->\n")
+        stop, lint = self.stop(), self.lint().stdout
+        self.assertNotIn("点名了改过文件的文档", stop)
+        self.assertIn("文档漂移（0）", lint)
+        for output in (stop, lint):
+            self.assertIn("文档核对无效", output)
+            warnings = output.split("文档核对无效", 1)[1]
+            for doc in names:
+                self.assertIn(doc, warnings)
+
+        self.write("src/decision.py", "decision = 2\n")
+        self.git("commit", "-qm", "code change", "--", "src/decision.py")
+        for output in (self.stop(), self.lint().stdout):
+            for doc in names:
+                self.assertIn(f"{doc}「Design」 → src/decision.py", output)
+
     def test_bare_and_partial_paths_resolve_to_tracked_files(self):
         self.write("docs/design.md", "# Design\n`decision.py` 与 `src/decision.py:decide` 与 `lib/gone.py`\n")
         self.write("app/src/decision.py", "def decide(): return 1\n")
