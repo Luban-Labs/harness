@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Find documents whose cited files changed, for Stop intake and lint preflight."""
+
+from collections import Counter, defaultdict
+from itertools import combinations
+import os
+from pathlib import Path, PurePosixPath
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+from judgment_twins import code_file
+from judgments import checked_commit, parse_section_fields, read_no_follow, resolve_root, table_issues
+from session_start import CORE_TABLE, archived_tasks, core_judgment_entries, markdown_fences
+from stop_evidence import git, git_root, shown
+
+
+TIME_BUDGET = 1.5
+LINT_BUDGET = 30
+LIST_LIMIT = 3
+ARCHIVE_THRESHOLD = 5
+ARCHIVE = PurePosixPath(".scratch/archive")
+LINT_SUBJECT = "docs(lint):"
+CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$")
+PATH_NAME = re.compile(r"[\w./-]+")
+FILE_SUFFIX = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}")
+
+
+def check_time(deadline):
+    if time.monotonic() >= deadline:
+        raise TimeoutError("document checks ran out of time")
+
+
+def git_text(root, deadline, *args):
+    value = git(root, deadline, *args)
+    if value is None:
+        raise RuntimeError(f"git {args[0]} failed")
+    return value
+
+
+def path_history(root, deadline, revision, paths, *, first_parent=True):
+    """Read commit/path batches newest first, including changes that were later reverted."""
+    if not paths or not revision:
+        return []
+    traversal = "--first-parent" if first_parent else "--full-history"
+    output = git_text(root, deadline, "--literal-pathspecs", "log", traversal,
+                      "--relative", "--diff-merges=first-parent", "--no-renames",
+                      "--format=%x00%H", "--name-only", "-z", revision, "--", *sorted(paths))
+    batches = []
+    fields = iter(output.split("\0"))
+    for field in fields:
+        check_time(deadline)
+        if not field:
+            if commit := next(fields, None):
+                batches.append((commit, set()))
+        else:
+            # Git adds one line break before its first filename in each batch.
+            changed = batches[-1][1]
+            changed.add(field if changed else field.removeprefix("\n"))
+    return batches
+
+
+def implicit_checks(root, deadline, history, names):
+    """Find the last commit changing each named card, including text removed from it."""
+    if not history or not names:
+        return {}
+    prefix = git_text(root, deadline, "rev-parse", "--show-prefix").removesuffix("\n")
+
+    def cards_at(commit):
+        text = git(root, deadline, "show", f"{commit}:{prefix}{CORE_TABLE}") if commit else None
+        return {name: section for name, _, section in core_judgment_entries(root, deadline, text=text or "")}
+
+    checked, commit = {}, history[0]
+    current = cards_at(commit)
+    pending = names & current.keys()
+    for older in [*history[1:], None]:
+        if not pending:
+            break
+        previous = cards_at(older)
+        for name in tuple(pending):
+            check_time(deadline)
+            if current[name] != previous.get(name):
+                checked[name] = commit
+                pending.remove(name)
+        current, commit = previous, older
+    return checked
+
+
+def card_references(root, deadline, head, entries, table_history):
+    """Pair each card's cited files with its explicit or implicit check commit."""
+    cards = [(name, {path for path, _ in implementations},
+              checked_commit(parse_section_fields(section)[0].get("核对", "")))
+             for name, implementations, section in entries if implementations]
+    implicit = implicit_checks(root, deadline, table_history,
+                               {name for name, _, stamp in cards if not stamp})
+    explicit = {}
+    for stamp in sorted({stamp for _, _, stamp in cards if stamp}):
+        base = (git(root, deadline, "rev-parse", "--verify", f"{stamp}^{{commit}}") or "").strip()
+        if base and (base == head or git(root, deadline, "merge-base", "--is-ancestor", base, head) is not None):
+            explicit[stamp] = base
+    return [(name, paths, explicit.get(stamp) if stamp else implicit.get(name))
+            for name, paths, stamp in cards]
+
+
+def changed_since(root, deadline, head, references):
+    """Find cited paths changed in commits reachable from HEAD after each baseline."""
+    watched = defaultdict(set)
+    for base, paths in references:
+        check_time(deadline)
+        if base and base != head:
+            watched[base].update(paths)
+    return {base: {path for _, changed in path_history(
+        root, deadline, f"{base}..{head}", paths, first_parent=False) for path in changed}
+        for base, paths in watched.items()}
+
+
+def cited_paths(root, document, deadline):
+    """Yield unique section/path references from inline Markdown code spans."""
+    title, seen = "", set()
+    for line, fenced in markdown_fences(read_no_follow(document).splitlines()):
+        check_time(deadline)
+        if fenced:
+            continue
+        if heading := HEADING.fullmatch(line):
+            title = heading[1]
+        for match in CODE_SPAN.finditer(line):
+            token = match[2].strip().partition(":")[0].removeprefix("./")
+            parts = token.split("/")
+            if (not token or len(token) > 4096 or not token.isprintable()
+                    or any(part in {"", ".", ".."} for part in parts)):
+                continue
+            path = root / token
+            if path.is_dir() or not path.resolve().is_relative_to(root):
+                continue
+            plausible = PATH_NAME.fullmatch(token) and (
+                FILE_SUFFIX.fullmatch(path.suffix) or (len(parts) > 1 and (root / parts[0]).is_dir())
+            )
+            if (title, token) in seen or not (path.is_file() or plausible):
+                continue
+            seen.add((title, token))
+            yield title, token
+
+
+def document_files(root, deadline):
+    agents = root / "AGENTS.md"
+    if not agents.is_symlink() and agents.is_file():
+        yield agents
+    docs = root / "docs"
+    if not docs.is_symlink():
+        for folder, dirs, files in os.walk(docs, followlinks=False):
+            check_time(deadline)
+            dirs.sort()
+            for name in sorted(files):
+                path = Path(folder) / name
+                if path.suffix == ".md" and not path.is_symlink() and path.is_file():
+                    yield path
+
+
+def document_checks(root, deadline):
+    """Collect the same pending cards and document drift for intake and lint."""
+    table = root / CORE_TABLE
+    entries = (core_judgment_entries(root, deadline, text=read_no_follow(table))
+               if not table.is_symlink() and table.is_file() else [])
+    documents, missing, sizes = {}, [], {}
+    for doc in document_files(root, deadline):
+        relative = doc.relative_to(root).as_posix()
+        sizes[relative] = doc.stat().st_size
+        if relative != CORE_TABLE and not relative.startswith("docs/adr/"):
+            documents[relative] = list(cited_paths(root, doc, deadline))
+    head = (git(root, deadline, "rev-parse", "--verify", "HEAD") or "").strip()
+    history = path_history(root, deadline, head, {CORE_TABLE, *documents})
+    latest = {}
+    for commit, paths in history:
+        for path in paths:
+            latest.setdefault(path, commit)
+    table_history = [commit for commit, paths in history if CORE_TABLE in paths]
+    card_refs = card_references(root, deadline, head, entries, table_history) if head else []
+    changed = changed_since(root, deadline, head, [
+        *((base, paths) for _, paths, base in card_refs),
+        *((latest.get(doc), {path for _, path in refs}) for doc, refs in documents.items() if refs),
+    ])
+    drift = []
+    for doc, references in documents.items():
+        for title, path in references:
+            check_time(deadline)
+            if not (root / path).is_file():
+                missing.append((doc, title, path))
+            if path in changed.get(latest.get(doc), ()):
+                drift.append((doc, title, path))
+    cards = [(name, sorted(touched)) for name, paths, base in card_refs
+             if (touched := paths.intersection(changed.get(base, ())))]
+    return cards, drift, missing, sizes, entries
+
+
+def recent_archives(root, deadline):
+    names = {task["name"] for task in archived_tasks(root, deadline=deadline)}
+    if len(names) < ARCHIVE_THRESHOLD:
+        return len(names)
+    if not git(root, deadline, "rev-parse", "--verify", "HEAD"):
+        return len(names)
+    for row in git_text(root, deadline, "log", "--format=%H%x00%s", "HEAD").splitlines():
+        check_time(deadline)
+        commit, _, subject = row.partition("\0")
+        if not subject.startswith(LINT_SUBJECT):
+            continue
+        for item in git_text(root, deadline, "ls-tree", "-rz", commit, "--", str(ARCHIVE)).split("\0"):
+            check_time(deadline)
+            meta, _, name = item.partition("\t")
+            path = PurePosixPath(name)
+            if meta.startswith("100") and path.name == "spec.md" and path.parent.parent == ARCHIVE:
+                names.discard(path.parent.name)
+        break
+    return len(names)
+
+
+def similar_modules(root, deadline):
+    """Compare same-name source modules in separate directory branches by nonblank line overlap."""
+    if git_root(root, deadline) is None:
+        return []
+    groups = defaultdict(list)
+    for name in sorted(set(git_text(root, deadline, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0"))):
+        check_time(deadline)
+        if code_file(name):
+            path = root / name
+            if not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(root):
+                groups[path.name].append(path)
+    matches = []
+    for paths in groups.values():
+        check_time(deadline)
+        if len(paths) < 2:
+            continue
+        lines = {}
+        for path in paths:
+            check_time(deadline)
+            try:
+                lines[path] = Counter(line.strip() for line in read_no_follow(path).splitlines() if line.strip())
+            except UnicodeError:
+                continue
+        for left, right in combinations(lines, 2):
+            check_time(deadline)
+            if left.parent.is_relative_to(right.parent) or right.parent.is_relative_to(left.parent):
+                continue
+            total = sum(lines[left].values()) + sum(lines[right].values())
+            if total and 5 * sum((lines[left] & lines[right]).values()) >= 2 * total:
+                matches.append(f"{left.relative_to(root)} ↔ {right.relative_to(root)}")
+    return matches
+
+
+def card_line(card):
+    name, paths = card
+    return f"{name} ← {', '.join(paths)}"
+
+
+def citation_line(reference):
+    doc, title, path = reference
+    return f"{doc}{f'「{title}」' if title else ''} → {path}"
+
+
+def reminder(cwd, root, task_root):
+    deadline = time.monotonic() + TIME_BUDGET
+    # A linked code worktree can use Tasks stored in the main worktree.
+    worktree = git_root(cwd, deadline)
+    if worktree is not None and not root.is_relative_to(worktree):
+        root = worktree
+    cards, drift, _, _, _ = document_checks(root, deadline)
+    archived = recent_archives(task_root, deadline)
+    lines = []
+    if cards:
+        lines.append(f"[harness] 待核卡（共 {len(cards)} 张）：" + "；".join(shown(card_line(card)) for card in cards[:LIST_LIMIT]))
+    if drift:
+        lines.append(f"[harness] 文档漂移（共 {len(drift)} 条）：" + "；".join(shown(citation_line(ref)) for ref in drift[:LIST_LIMIT]))
+    if archived >= ARCHIVE_THRESHOLD:
+        lines.append(f"[harness] 文档 lint：上次 lint 以来新归档 {archived} 个 Task，"
+                     "运行 python3 .claude/hooks/doc_sync.py lint 并按文档 lint 流程收件。")
+    check_time(deadline)
+    return "\n".join(lines)
+
+
+def lint(root):
+    deadline = time.monotonic() + LINT_BUDGET
+    cards, drift, missing, sizes, entries = document_checks(root, deadline)
+    shape, orphans = table_issues(root, entries=entries, deadline=deadline)
+    absent = [(CORE_TABLE, name, path) for name, refs, _ in entries for path in dict(refs)
+              if not (root / path).is_file()]
+    groups = (
+        ("待核卡", map(card_line, cards)),
+        ("文档漂移", map(citation_line, drift)),
+        ("找不到的路径", map(citation_line, [*absent, *missing])),
+        ("判断表形状", (f"{name}: {' / '.join(issues)}" for name, issues in shape)),
+        ("孤儿详情", (f"{path}: {reason}" for path, reason in orphans)),
+        ("兄弟目录同名相似模块", similar_modules(root, deadline)),
+        ("文档字节", (f"{size} 字节  {path}" for path, size in sizes.items())),
+    )
+    output = []
+    for heading, items in groups:
+        check_time(deadline)
+        lines = [shown(item) for item in items]
+        output.extend([f"{heading}（{len(lines)}）", *(f"  {line}" for line in lines)])
+    check_time(deadline)
+    print("\n".join(output))
+
+
+def main(argv):
+    if argv != ["lint"]:
+        if argv:
+            print("用法: python3 .claude/hooks/doc_sync.py lint", file=sys.stderr)
+        return 1 if argv else 0
+    try:
+        lint(resolve_root(Path.cwd()))
+    except Exception as error:
+        print(f"文档 lint 预检失败: {shown(str(error))}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

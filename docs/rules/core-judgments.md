@@ -14,12 +14,6 @@
 - 语义例外:无
 - 待收口:`migrate_trellis._normalize_scope` 另写一份(多拦 `.git` 与符号链接但漏拦反斜杠);计划改用 `task_scope` 再补两项校验。
 
-## 类型
-- 定义:spec 头部 `类型:` 的值,按头部解析的口径读:键两侧空格、全角冒号都认;没写为空,Stop 第 7 条按记录查。
-- 唯一实现:`.claude/hooks/session_start.py:read_task`
-- 语义例外:无
-- 待收口:无
-
 ## 认领
 - 定义:spec 的 `会话:` 等于会话 ID 或为其 ≥8 位前缀即认领(DSH 顶层须为 `session-` 加 ≥8 位 UUID),看板探测进程与记录亦按此匹配。
 - 唯一实现:`.claude/hooks/session_start.py:session_matches`
@@ -45,8 +39,8 @@
 - 待收口:无
 
 ## spec 的节
-- 定义:spec 里以 `## ` 开头的行起一节,标题是其后两头去空格的文字,按标题开头认节(如「验收」「进展」);一节到下一个 `## ` 或 `# ` 标题为止;同名的节有几个,按出现顺序连起来读。
-- 唯一实现:`.claude/hooks/session_start.py:spec_sections`
+- 定义:harness 必需的节是代码围栏外标题以「验收」和「进展」开头的两种二级节，其余正文自由。
+- 唯一实现:`.claude/hooks/session_start.py:missing_spec_sections`
 - 语义例外:无
 - 待收口:无
 
@@ -101,16 +95,16 @@
 - 待收口:无
 
 ## 工作树代码范围
-- 定义:从当前 git 仓库和可验证的同仓 worktree 找用于同类判断与字典更新提醒的代码范围,不把其他仓库或未登记目录算入。
+- 定义:当前 Git 仓库登记的工作树根目录集合，较深的根优先供同类判断和判断表形状检查定位文件。
 - 唯一实现:`.claude/hooks/stop_evidence.py:worktree_roots`
 - 语义例外:无
 - 待收口:无
 
-## 代码里某个名字的定义
-- 定义:Python 整文件某名字的全部定义签名(含嵌套层与份数,保留装饰器、类型参数、参数返回、基类关键字与顶层/类赋值层级,不含函数体与值)。
-- 唯一实现:`.claude/hooks/dictionary_updates.py:definition_signatures`
+## 文档待核
+- 定义:卡片核对提交之后有提交改过唯一实现文件，或文档最后修改提交之后有提交改过该文档点名的文件。
+- 唯一实现:`.claude/hooks/doc_sync.py:document_checks`
 - 语义例外:无
-- 待收口:`.claude/hooks/judgment_twins.py:definitions` 仍按片段正则认定义,暂不合并。
+- 待收口:无
 
 ## 判断表形状
 - 定义:校验核心判断表每节字段、字符上限、禁写项、唯一实现引用格式及 `docs/judgments/` 断链、符号链接与孤儿文件。

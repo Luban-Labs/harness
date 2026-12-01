@@ -358,11 +358,15 @@ class MigrateTrellisBlackBoxTest(unittest.TestCase):
         self.assertTrue((self.root / ".claude/hooks/session_start.py").is_file())
         self.assertTrue((self.root / ".claude/hooks/stop_guard.py").is_file())
         for name in ("session_start.py", "stop_guard.py", "stop_evidence.py",
-                     "judgment_twins.py", "dictionary_updates.py", "judgments.py"):
+                     "judgment_twins.py", "doc_sync.py", "judgments.py"):
             self.assertEqual((self.root / ".claude/hooks" / name).read_bytes(),
                              (ROOT / ".claude/hooks" / name).read_bytes())
-        self.assertTrue((self.root / ".agents/skills/interview-me/SKILL.md").is_file())
-        self.assertTrue((self.root / ".claude/skills/interview-me").is_symlink())
+        for source in (ROOT / "vendor/matt").iterdir():
+            if source.is_dir():
+                link = self.root / ".claude/skills" / source.name
+                self.assertEqual(os.readlink(link), f"../../.agents/skills/{source.name}")
+                self.assertEqual((link / "SKILL.md").read_bytes(), (source / "SKILL.md").read_bytes())
+        self.assertFalse((self.root / ".agents/skills/interview-me").exists())
 
     def test_apply_reports_remaining_manual_trellis_references(self):
         result = self.apply_fixture()
@@ -517,12 +521,12 @@ class MigrateTrellisBlackBoxTest(unittest.TestCase):
         self.assertEqual(snapshot(self.root), stable)
 
         (self.root / "docs/rules/architecture.md").unlink()
-        (self.root / ".claude/hooks/dictionary_updates.py").unlink()
+        (self.root / ".claude/hooks/doc_sync.py").unlink()
         damaged = snapshot(self.root)
         result = self.run_migrate(*self.migrate_args("--apply"))
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("docs/rules/architecture.md", result.stdout)
-        self.assertIn(".claude/hooks/dictionary_updates.py", result.stdout)
+        self.assertIn(".claude/hooks/doc_sync.py", result.stdout)
         self.assertEqual(snapshot(self.root), damaged)
 
     def test_late_install_conflict_rejects_the_entire_plan_before_any_write(self):
@@ -772,6 +776,7 @@ class MigrateTrellisBlackBoxTest(unittest.TestCase):
             sitecustomize = guard / "sitecustomize.py"
             sitecustomize.write_text(
                 "import os\n"
+                "from functools import partial\n"
                 "GUARD = os.path.abspath(os.environ['TRELLIS_TEST_GIT_DIR'])\n"
                 "TOUCHED = os.environ['TRELLIS_TEST_TOUCHED']\n"
                 "def mark():\n"
@@ -779,13 +784,13 @@ class MigrateTrellisBlackBoxTest(unittest.TestCase):
                 "    os.close(fd)\n"
                 "def guarded(function):\n"
                 "    def call(path, *args, **kwargs):\n"
-                "        if isinstance(path, (str, bytes)):\n"
+                "        if isinstance(path, (str, bytes, os.PathLike)):\n"
                 "            absolute = os.path.abspath(os.fsdecode(path))\n"
                 "            if absolute == GUARD or absolute.startswith(GUARD + os.sep):\n"
                 "                mark()\n"
                 "                raise RuntimeError('forbidden .git metadata access')\n"
                 "        return function(path, *args, **kwargs)\n"
-                "    return call\n"
+                "    return partial(call)\n"  # Python 3.9 pathlib stores stat as a class attribute.
                 "os.stat = guarded(os.stat)\n"
                 "os.lstat = guarded(os.lstat)\n"
                 "def audit(event, args):\n"

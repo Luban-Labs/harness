@@ -849,7 +849,6 @@ def _plan_install(plan):
         if plan._safe_parents(plan.root / rel):
             base.copy(src, rel.as_posix())
     created = {
-        plan.root / "docs/decisions.md": init.LEDGER,
         plan.root / ".scratch/.gitkeep": "",
     }
     # The routing table copied from templates/AGENTS.md points at this file.
@@ -869,9 +868,10 @@ def _plan_install(plan):
         else:
             rel = path.relative_to(plan.root).as_posix()
             base.write_if_missing(rel, content)
-    skill = plan.root / ".agents/skills/interview-me"
-    if plan._safe_parents(skill):
-        base.copytree(HARNESS / ".agents/skills/interview-me", ".agents/skills/interview-me")
+    for source, agent, claude_skill, link_target in init.matt_skill_paths():
+        if plan._safe_parents(plan.root / agent):
+            base.copytree(source, agent)
+        plan.link(plan.root / claude_skill, link_target)
     for conflict in base.conflicts:
         plan.conflict(conflict)
     for kept in base.kept:
@@ -894,9 +894,6 @@ def _plan_install(plan):
     codex_hooks = plan.root / ".codex/hooks"
     if plan._safe_parents(codex_hooks):
         plan.link(codex_hooks, "../.claude/hooks")
-    claude_skill = plan.root / ".claude/skills/interview-me"
-    if plan._safe_parents(claude_skill):
-        plan.link(claude_skill, "../../.agents/skills/interview-me")
 
 
 def _fully_migrated(root):
@@ -913,21 +910,19 @@ def _fully_migrated(root):
         if (not _safe_without_follow(root, target) or target.is_symlink() or not target.is_file()
                 or target.read_bytes() != source.read_bytes()):
             problems.append(rel.as_posix())
-    skill = root / ".agents/skills/interview-me"
-    skill_links = []
-    if _safe_without_follow(root, skill) and skill.is_dir() and not skill.is_symlink():
-        _, _, skill_links, skill_git = _walk(skill)
-    else:
-        skill_git = []
-    if (not _safe_without_follow(root, skill) or skill.is_symlink() or not skill.is_dir()
-            or skill_links or skill_git or not init.same_tree(
-                HARNESS / ".agents/skills/interview-me", skill)):
-        problems.append(".agents/skills/interview-me/")
-    links = (
+    links = [
         (Path("CLAUDE.md"), "AGENTS.md"),
         (Path(".codex/hooks"), "../.claude/hooks"),
-        (Path(".claude/skills/interview-me"), "../../.agents/skills/interview-me"),
-    )
+    ]
+    for source, agent, claude_skill, link_target in init.matt_skill_paths():
+        skill = root / agent
+        if not _safe_without_follow(root, skill) or skill.is_symlink() or not skill.is_dir():
+            problems.append(f"{agent}/")
+        else:
+            _, _, skill_links, skill_git = _walk(skill)
+            if skill_links or skill_git or not init.same_tree(source, skill):
+                problems.append(f"{agent}/")
+        links.append((Path(claude_skill), link_target))
     for rel, target in links:
         path = root / rel
         if rel == Path("CLAUDE.md"):
@@ -961,8 +956,7 @@ def _fully_migrated(root):
                 problems.append("AGENTS.md 路由表")
         except (OSError, UnicodeError, ValueError):
             problems.append("AGENTS.md")
-    for rel in (Path(init.ARCHITECTURE), Path(init.CORE_JUDGMENTS),
-                Path("docs/decisions.md"), Path(".scratch/.gitkeep")):
+    for rel in (Path(init.ARCHITECTURE), Path(init.CORE_JUDGMENTS), Path(".scratch/.gitkeep")):
         path = root / rel
         if (not _safe_without_follow(root, path) or path.is_symlink()
                 or not path.is_file()):
@@ -1087,6 +1081,8 @@ def main(argv=None):
         except Exception as exc:
             print(f"执行失败: {exc}")
             return 1
+        if ordered:
+            print(init.MATT_SETUP)
 
     if final_codex is not None:
         print("Codex hook trust entries (只打印,不写用户配置):")

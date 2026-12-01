@@ -19,6 +19,7 @@ OWNER_LIMIT = 8
 MISSING_CONCEPT_LIMIT = 3
 ARCHIVE_LIMIT = 1000
 STATUS = {"ready-for-agent", "in-progress", "done"}
+STATUS_LINE = re.compile(r"Status[：:]\s*(.*)")
 HEADER = re.compile(r"^([^:#：]+)[：:]\s*(.*)$")
 CHECK = re.compile(r"^\s*-\s*\[([ xX])\]\s*\[(我|你|等)\]\s*(.*)$")
 NEXT = re.compile(r"(?:^|\|)\s*next[：:]\s*([^|]*)")
@@ -28,6 +29,39 @@ STAMP = re.compile(r"^\s*-\s*(\d{2})-(\d{2})\s+(\d{2}):(\d{2})\b")
 FENCE = re.compile(r"\s*(`{3,}|~{3,})")
 CORE_TABLE = "docs/rules/core-judgments.md"
 DSH_SESSION = re.compile(r"session-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+TASK_STATUS = "Status: ready-for-agent"
+TASK_ORIGIN = "建单"
+TASK_HEADERS = {TASK_ORIGIN, "会话", "Scope", "工作区", "Tickets", "类型"}
+SPEC_SKELETON = f"""{TASK_STATUS}
+{TASK_ORIGIN}: <命中哪条>
+
+# {{name}}
+
+目标: <一句话>
+
+## 验收
+
+- [ ] [我] <验收项>
+
+## 进展
+"""
+
+
+def markdown_fences(lines):
+    """Yield each Markdown line and whether it belongs to a fenced code block."""
+    fence = ""
+    for line in lines:
+        match = FENCE.match(line)
+        if fence:
+            yield line, True
+            if (match and match[1][0] == fence[0] and len(match[1]) >= len(fence)
+                    and not line.strip().strip(fence[0])):
+                fence = ""
+        elif match:
+            fence = match[1]
+            yield line, True
+        else:
+            yield line, False
 
 
 def main_worktree(root):
@@ -98,10 +132,12 @@ def task_scope(root, value):
 
 
 def spec_sections(lines):
-    """List (line index, title, body) per `## ` heading; a body runs to the next `## ` or `# ` heading."""
+    """List (line index, title, body) per unfenced `## ` heading."""
     sections = []
     body = None
-    for index, line in enumerate(lines):
+    for index, (line, fenced) in enumerate(markdown_fences(lines)):
+        if fenced:
+            continue
         if line.startswith("## "):
             body = []
             sections.append((index, line[3:].strip(), body))
@@ -117,10 +153,35 @@ def section_lines(sections, name):
     return [line for _, title, body in sections if title.startswith(name) for line in body if line.strip()]
 
 
+def missing_spec_sections(sections):
+    """Return the harness section names missing from a spec."""
+    return [name for _, name, _ in spec_sections(SPEC_SKELETON.splitlines())
+            if not any(title.startswith(name) for _, title, _ in sections)]
+
+
 def ready_to_close(task):
     """待结案: the Task has [我] checks and every one is ticked."""
     mine = [checked for checked, actor, _ in task["checks"] if actor == "我"]
     return bool(mine) and all(mine)
+
+
+def spec_header(lines, start, *, strict=True, allowed=None):
+    fields = {}
+    body = start
+    while body < len(lines) and lines[body].strip() and not lines[body].lstrip().startswith("#"):
+        match = HEADER.fullmatch(lines[body])
+        if not match or not match.group(1).strip():
+            if not strict:
+                break
+            raise ValueError("invalid header")
+        key = match.group(1).strip()
+        if allowed is not None and key not in allowed:
+            break
+        if key in fields or key == "Status":
+            raise ValueError("duplicate header")
+        fields[key] = match.group(2).strip()
+        body += 1
+    return fields, body
 
 
 def read_task(spec, root):
@@ -129,23 +190,13 @@ def read_task(spec, root):
     if spec.is_symlink() or not spec.is_file():
         raise ValueError("invalid spec")
     lines = spec.read_text(encoding="utf-8").splitlines()
-    first = re.fullmatch(r"Status[：:]\s*(.*)", lines[0]) if lines else None
+    first = STATUS_LINE.fullmatch(lines[0]) if lines else None
     if first is None:
         raise ValueError("missing Status")
     status = first.group(1).strip()
     if status not in STATUS:
         raise ValueError("invalid Status")
-    fields = {}
-    body = 1
-    while body < len(lines) and lines[body].strip() and not lines[body].lstrip().startswith("#"):
-        match = HEADER.fullmatch(lines[body])
-        if not match or not match.group(1).strip():
-            raise ValueError("invalid header")
-        key = match.group(1).strip()
-        if key in fields or key == "Status":
-            raise ValueError("duplicate header")
-        fields[key] = match.group(2).strip()
-        body += 1
+    fields, body = spec_header(lines, 1)
     scope_value = scope = None
     if "Scope" in fields:
         scope_value, scope = task_scope(root, fields["Scope"])
@@ -167,7 +218,7 @@ def read_task(spec, root):
         next_text = ball_match.group(2).strip()
     return {
         "name": spec.parent.name, "status": status, "session": fields.get("会话", ""),
-        "kind": fields.get("类型", ""),
+        "kind": fields.get("类型", ""), "template": TASK_ORIGIN in fields or "类型" in fields,
         "scope": scope, "scope_value": scope_value, "progress": progress,
         "takeovers": takeovers,
         "ball": ball, "next": next_text, "done": done_match.group(1).strip() if done_match else "",
@@ -242,25 +293,31 @@ def load_tasks(root):
     scratch = root / ".scratch"
     if scratch.is_symlink() or not scratch.is_dir():
         return [], [], []
-    active, ready, archived = [], [], []
+    active, ready = [], []
     for task in read_tasks(root):
         if task["status"] == "ready-for-agent":
             ready.append(task["name"])
         else:
             active.append(task)
+    return active, ready, list(archived_tasks(root, limit=ARCHIVE_LIMIT))
+
+
+def archived_tasks(root, *, limit=None, deadline=None):
+    scratch = root / ".scratch"
     archive = scratch / "archive"
-    if archive.is_dir() and not archive.is_symlink():
+    if not scratch.is_symlink() and archive.is_dir() and not archive.is_symlink():
         scanned = 0
         for path in sorted(archive.iterdir()):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("archive scan ran out of time")
             if not path.is_dir() or path.is_symlink() or not (path / "spec.md").exists():
                 continue
             scanned += 1
-            if scanned > ARCHIVE_LIMIT:
+            if limit is not None and scanned > limit:
                 break
             task = task_at(path, root)
             if task is not None:
-                archived.append(task)
-    return active, ready, archived
+                yield task
 
 
 def parse_implementation_ref(reference, root):
@@ -280,23 +337,13 @@ def core_judgment_entries(root, deadline=None, *, text=None):
     entries = []
     current = None
     body = None
-    fence = ""
-
     def scan(lines):
-        nonlocal current, body, fence
-        for raw_line in lines:
+        nonlocal current, body
+        for raw_line, fenced in markdown_fences(lines):
             line = raw_line.rstrip("\r\n")
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("responsibility table scan ran out of time")
-            match = FENCE.match(line)
-            if fence:
-                if body is not None:
-                    body.append(line)
-                if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence) \
-                        and not line.strip().strip(fence[0]):
-                    fence = ""
-            elif match:
-                fence = match.group(1)
+            if fenced:
                 if body is not None:
                     body.append(line)
             elif line.startswith("## "):
@@ -597,7 +644,7 @@ def board(root, session_id="", include_session=True, *, dsh_session_records=(),
     if include_session and session_id:
         session_line = f"[harness] 本会话 ID: {session_id}"
         if allow_own:
-            session_line += ";开工或接手 Task 时写进它 spec 头部「会话:」行;建 Task 用 python3 .claude/hooks/session_start.py --new-task <名> --kind 功能|记录"
+            session_line += ";开工或接手 Task 时写进它 spec 头部「会话:」行;建 Task 用 python3 .claude/hooks/session_start.py --new-task <名>"
         lines.append(session_line)
         for task in active:
             if (allow_own and task["status"] == "in-progress" and task["session"]
@@ -639,72 +686,89 @@ def board(root, session_id="", include_session=True, *, dsh_session_records=(),
     return "\n".join(lines)
 
 
-def template_skeleton(root):
-    """Read the first Markdown code block of the project's sole spec template."""
-    template = root / ".agents/skills/interview-me/templates/spec.md"
-    if not template.is_file():
-        raise ValueError("模板文件缺失")
-    lines = template.read_text(encoding="utf-8").splitlines()
-    start = next((i for i, line in enumerate(lines) if line.strip() == "```md"), None)
-    if start is None:
-        raise ValueError("模板没有 ```md 骨架")
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].strip() == "```"), None)
-    if end is None:
-        raise ValueError("模板没有完整的 ```md 骨架")
-    return lines[start + 1:end]
+def supplement_spec(content):
+    """Add missing harness metadata and sections while retaining every original line."""
+    lines = content.splitlines(keepends=True)
+    plain = [line.rstrip("\r\n") for line in lines]
+    newline = "\r\n" if "\r\n" in content else "\n"
+    has_status = bool(plain and STATUS_LINE.fullmatch(plain[0]))
+    first = int(has_status)
+    fields, body = spec_header(plain, first, strict=False, allowed=None if has_status else TASK_HEADERS)
+    prefix = "" if has_status else TASK_STATUS + newline
+    prefix += "".join(lines[:body])
+    if TASK_ORIGIN not in fields:
+        if not prefix.endswith(("\n", "\r")):
+            prefix += newline
+        prefix += f"{TASK_ORIGIN}:{newline}"
+    if body < len(plain) and plain[body].strip() and (not has_status or not plain[body].lstrip().startswith("#")):
+        prefix += newline
+    updated = prefix + "".join(lines[body:])
+    for title in missing_spec_sections(spec_sections(plain[body:])):
+        if not updated.endswith(("\n", "\r")):
+            updated += newline
+        if not updated.endswith(newline * 2):
+            updated += newline
+        updated += f"## {title}{newline}"
+    return updated
 
 
 def new_task(args):
-    if (len(args) not in (4, 6) or args[0] != "--new-task" or args[2] != "--kind"
-            or (len(args) == 6 and args[4] != "--cwd")):
-        raise ValueError("参数格式应为 --new-task <名> --kind 功能|记录 [--cwd <目录>]")
-    name, kind = args[1], args[3]
-    if not name or any(char in name for char in "/\\\n\r") or name.startswith(".") or name == "archive":
+    flags = args[2::2]
+    if (len(args) not in (2, 4, 6) or args[0] != "--new-task"
+            or len(set(flags)) != len(flags) or set(flags) - {"--kind", "--cwd"}):
+        raise ValueError("参数格式应为 --new-task <名> [--kind 任意] [--cwd <目录>]")
+    name = args[1]
+    if (not name or any(char in name for char in "/\\\n\r") or name.startswith(".")
+            or name in {"archive", "--cwd", "--kind"}):
         raise ValueError("Task 名不合法")
-    if kind not in ("功能", "记录"):
-        raise ValueError("类型只能是 功能 或 记录")
-    cwd = Path(args[5] if len(args) == 6 else os.getcwd())
+    cwd = Path(dict(zip(flags, args[3::2])).get("--cwd", os.getcwd()))
     if not cwd.is_dir():
         raise ValueError("目录不存在")
     _, root = project_roots(cwd)
     if root is None:
         raise ValueError("找不到 Task 主工作树")
-    skeleton = template_skeleton(root)
-    sections = []
-    current = []
-    for line in skeleton:
-        if line.startswith("## "):
-            sections.append(current)
-            current = []
-        current.append(line)
-    sections.append(current)
-    lines = [line for section in sections
-             if kind == "功能" or not any(item.strip() == "<!-- 记录可省 -->" for item in section)
-             for line in section if line.strip() != "<!-- 记录可省 -->"]
-    lines = [f"类型: {kind}" if line == "类型: <功能|记录>" else
-             f"# {name}" if line == "# <功能名>" else line for line in lines]
-    compact = []
-    for line in lines:
-        if line or (compact and compact[-1]):
-            compact.append(line)
-    content = "\n".join(compact).rstrip() + "\n"
     folder = root / ".scratch" / name
-    try:
+    created = not folder.exists() and not folder.is_symlink()
+    if created:
         folder.mkdir()
-    except FileExistsError as error:
-        raise ValueError("Task 目录已存在") from error
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError("Task 目录类型不合法")
+    spec = folder / "spec.md"
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder, delete=False) as stream:
+        if spec.is_symlink() or (spec.exists() and not spec.is_file()):
+            raise ValueError("spec.md 类型不合法")
+        if spec.exists():
+            original = spec.read_bytes()
+            content = supplement_spec(original.decode("utf-8")).encode("utf-8")
+            if content == original:
+                return spec
+        else:
+            original = None
+            content = SPEC_SKELETON.format(name=name).encode("utf-8")
+        with tempfile.NamedTemporaryFile("wb", dir=folder, delete=False) as stream:
             temporary = Path(stream.name)
             stream.write(content)
-        os.replace(temporary, folder / "spec.md")
+        if original is None:
+            os.link(temporary, spec)
+        else:
+            if spec.is_symlink() or spec.read_bytes() != original:
+                raise ValueError("spec.md 在补齐期间被修改")
+            os.chmod(temporary, spec.stat().st_mode & 0o7777)
+            os.replace(temporary, spec)
     except Exception:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-        folder.rmdir()
+        if created:
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
         raise
-    return folder / "spec.md"
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return spec
 
 
 def main():
@@ -761,7 +825,7 @@ if __name__ == "__main__":
     if sys.argv[1:] and (sys.argv[1] != "--board" or "--new-task" in sys.argv[2:]):
         try:
             path = new_task(sys.argv[1:])
-            print(f"{path} 按模板逐节填写;必填节没内容写「无」")
+            print(f"{path} 已备齐 harness 骨架，请填写建单、验收与进展。")
         except Exception as error:
             print(f"[harness] 建 Task 失败: {error}", file=sys.stderr)
             sys.exit(1)

@@ -36,7 +36,10 @@ def reminder(task, busy):
         )
     if ready_to_close(task):
         return (
-            f"[harness] Task {name} 的 [我] 验收项已全部勾上:现在做收件三问;归档前过一遍没勾的 [你]:已做的勾上、不用的删掉、在等事件的改成 [等];再"
+            f"[harness] Task {name} 的 [我] 验收项已全部勾上:现在做收件两问。"
+            "逐条答下方点名的文档节「还对(卡片把核对改成当前提交号) / 已改 / 该删」;"
+            "过 ADR 三条门槛的决定写进 docs/adr/，推翻的旧 ADR 删掉，收口了各自为政就补守卫测试。"
+            "归档前过一遍没勾的 [你]:已做的勾上、不用的删掉、在等事件的改成 [等];再"
             "改 Status: done 并归档,剩下的项看板会继续列出。"
         )
     ball = task["ball"]
@@ -44,7 +47,7 @@ def reminder(task, busy):
     if ball == "我" and not busy:
         return (
             f"[harness] Task {name} 的 next 是你自己的事({next_text[:60]}):接着做,"
-            "做完勾上对应的验收项;[我] 项全勾就直接收件三问、改 done、归档,不要把核验或关闭写成「你:」。"
+            "做完勾上对应的验收项;[我] 项全勾就直接收件两问、改 done、归档,不要把核验或关闭写成「你:」。"
             "做不了就先追加一行进展,把 next 改成「你: <owner 要做的具体动作>」或"
             "「等: <在等什么>(回看: <几点、由谁、怎么看>)」再停;owner 让停或本轮在问别的事时写「等: owner 下一步安排(回看: owner 下次开口)」。"
         )
@@ -104,45 +107,26 @@ def unsourced_items(lines):
             if not re.fullmatch(r"(?:[-*+]\s*)?无[。.]?", item) and not SOURCE.search(item[:SOURCE_WINDOW])]
 
 
-def spec_reminder(task, root, skeleton):
-    """Collect all template violations for one parseable Task."""
-    from session_start import section_lines, spec_sections
+def spec_reminder(task, root):
+    """Collect harness format violations for one parseable Task."""
+    from session_start import (SPEC_SKELETON, markdown_fences, missing_spec_sections,
+                               section_lines, spec_sections)
     from stop_evidence import shown
 
     lines = task["spec"].read_text(encoding="utf-8").splitlines()
     sections = spec_sections(lines)
     progress = section_lines(sections, "进展")
     problems = []
-    if skeleton is not None:
-        names = []
-        optional = set()
-        record_skips = set()
-        for line in skeleton:
-            if line.startswith("## "):
-                names.append(line[3:].strip())
-            elif names and line.strip() == "<!-- 记录可省 -->":
-                record_skips.add(names[-1])
-            elif names and line.strip().startswith("<选填"):
-                optional.add(names[-1])
-        kind = task["kind"]
-        required = [name for name in names if name not in (optional if kind == "功能" else record_skips)]
-        missing = [name for name in required
-                   if not any(title.startswith(name) for _, title, _ in sections)]
-        first_section = sections[0][0] if sections else len(lines)
-        if not any(re.match(r"^目标[：:]", line) for line in lines[:first_section]):
-            missing.insert(0, "目标")
-        if missing:
-            problems.append("缺必填节: " + "、".join(missing))
-        extra = [title for _, title, _ in sections if not any(title.startswith(name) for name in names)]
-        if extra:
-            problems.append("骨架以外的节: " + "、".join(extra))
-        placeholders = {line.strip() for line in skeleton if re.search(r"<[^<>]+>", line)}
-        if any(line.strip() in placeholders for line in lines):
-            problems.append("还留着骨架占位行")
-        bare = unsourced_items(section_lines(sections, "不做"))
-        if bare:
-            listed = "、".join("「" + shown(re.sub(r"^[-*+]\s*", "", item)[:30]) + "」" for item in bare[:3])
-            problems.append(f"「不做」有 {len(bare)} 项没写出处(owner 原话、已验证的失败或文档位置):{listed}")
+    missing = missing_spec_sections(sections)
+    if missing:
+        problems.append("缺必填节: " + "、".join(missing))
+    placeholders = {line.strip() for line in SPEC_SKELETON.splitlines() if re.search(r"<[^<>]+>", line)}
+    if any(line.strip() in placeholders for line, fenced in markdown_fences(lines) if not fenced):
+        problems.append("还留着骨架占位行")
+    bare = unsourced_items(section_lines(sections, "不做"))
+    if bare:
+        listed = "、".join("「" + shown(re.sub(r"^[-*+]\s*", "", item)[:30]) + "」" for item in bare[:3])
+        problems.append(f"「不做」有 {len(bare)} 项没写出处(owner 原话、已验证的失败或文档位置):{listed}")
     if progress and len(progress[-1]) > 200:
         problems.append("进展最后一行超过 200 字")
     if sum(bool(re.match(r"^- \d{2}-\d{2}", line)) for line in progress) > 30:
@@ -153,7 +137,7 @@ def spec_reminder(task, root, skeleton):
     if problems:
         return (f"[harness] Task {task['name']} 的 spec 不合模板:"
                 + ";".join(problems)
-                + "。照 .agents/skills/interview-me/templates/spec.md 改好再停。")
+                + "。补齐 harness 验收与进展并修正上面点名的内容。")
 
 
 def written_specs(payload, tasks, claimed):
@@ -170,7 +154,7 @@ def written_specs(payload, tasks, claimed):
         spec = task["spec"]
         if spec in owned or task["session"]:
             continue
-        if not task["kind"]:
+        if not task["template"]:
             continue
         # A spec untouched since this transcript began cannot carry this session's edits.
         if born is not None and spec.stat().st_mtime < born:
@@ -286,12 +270,12 @@ def twin_reminder(payload, cwd, root):
         return None
 
 
-def dictionary_reminder(payload, cwd, root):
-    """Drop only the dictionary reminder if its optional check fails or exceeds its budget."""
+def doc_sync_reminder(cwd, root, task_root):
+    """Drop only the document checks when they fail or exceed their budget."""
     try:
-        from dictionary_updates import reminder as dictionary
+        from doc_sync import reminder as doc_sync
 
-        return dictionary(payload, cwd, root)
+        return doc_sync(cwd, root, task_root)
     except Exception:
         return None
 
@@ -308,7 +292,7 @@ def judgment_reminder(payload, cwd, root):
 
 def task_reminder(payload, cwd, scan_root, task_root):
     """Return this stop's Task reminders: claimed Tasks and written specs first, else the fallback."""
-    from session_start import read_tasks, session_matches, task_scope, template_skeleton
+    from session_start import read_tasks, ready_to_close, session_matches, task_scope
 
     tasks = read_tasks(task_root)
     session_id = payload.get("session_id")
@@ -323,17 +307,18 @@ def task_reminder(payload, cwd, scan_root, task_root):
         else []
     )
     busy = bool(payload.get("background_tasks") or payload.get("session_crons"))
-    try:
-        skeleton = template_skeleton(task_root)
-    except (OSError, UnicodeError, ValueError):
-        skeleton = None
     messages = []
+    checked_docs = False
     for task in claimed:
-        message = reminder(task, busy) or spec_reminder(task, task_root, skeleton)
+        message = reminder(task, busy) or spec_reminder(task, task_root)
         if message:
             messages.append(message)
+            if not checked_docs and task["status"] != "done" and ready_to_close(task):
+                checked_docs = True
+                if docs := doc_sync_reminder(cwd, scan_root or task_root, task_root):
+                    messages.append(docs)
     failing = [(task, message) for task in written_specs(payload, tasks, claimed)
-               if (message := spec_reminder(task, task_root, skeleton))]
+               if (message := spec_reminder(task, task_root))]
     # Transcripts run to hundreds of MB: scan once, and only when some spec fails.
     if failing:
         try:
@@ -395,7 +380,6 @@ def main():
     # Optional reminders share the existing output and fail independently.
     messages = [message for message in (task_reminder(payload, cwd, scan_root, task_root),
                                         twin_reminder(payload, cwd, task_root),
-                                        dictionary_reminder(payload, cwd, task_root),
                                         judgment_reminder(payload, cwd, scan_root or task_root)) if message]
     if messages:
         return output_message("\n".join(messages), dsh_host() or "turn_id" in payload)

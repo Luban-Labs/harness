@@ -15,12 +15,13 @@ SECTION_LIMIT = 3
 MAX_SECTION_CHARS = 300
 MAX_ITEM_CHARS = 120
 REQUIRED_FIELDS = ("定义", "唯一实现", "语义例外", "待收口")
-ALL_FIELDS = REQUIRED_FIELDS + ("详情",)
+ALL_FIELDS = REQUIRED_FIELDS + ("核对", "详情")
 MULTI_FIELDS = {"语义例外", "待收口"}
 DETAIL_DIR = "docs/judgments"
 FIELD_RE = re.compile(r"^-\s*([^:：\s][^:：]*?)\s*[:：]\s*(.*)$")
 SUBITEM_RE = re.compile(r"^\s+-\s+(.*)$")
 IMPL_LINE_RE = re.compile(r"^`[^`\r\n]+`(?:[\s,，、;；/|]+`[^`\r\n]+`)*$")
+CHECKED_COMMIT_RE = re.compile(r"(`?)([0-9a-fA-F]{7,40})\1")
 SOURCE_TAG_RE = re.compile(r"出处\s*[:：]")
 BACKTICK_PATH_RE = re.compile(r"`[^`\r\n]*(?:/|\.[A-Za-z])[^`\r\n]*`")
 PROSE_PATH_RE = re.compile(
@@ -48,7 +49,8 @@ USAGE = """用法: python3 .claude/hooks/judgments.py <子命令> [参数] [--cw
   - 每节 <= 300 字;禁「出处:」「出处：」与 MM-DD 日期(前后非数字即算,紧邻字母同禁;文件路径与版本号除外)
   - 必填:定义(一句 <= 120 字)、唯一实现(反引号「路径:名」加分隔符或「待定」)、
     语义例外(每项一行 <= 120 字,无则写「无」)、待收口(同上)
-  - 可选:详情(指向 docs/judgments/<概念名>.md;路径及上级不许为符号链接,未链文件算孤儿)"""
+  - 可选:核对(7–40 位十六进制提交号,可加反引号)、
+    详情(指向 docs/judgments/<概念名>.md;路径及上级不许为符号链接,未链文件算孤儿)"""
 
 
 def check_time(deadline):
@@ -116,6 +118,12 @@ def check_definition(value):
     if re.search(r"[。！？]", stripped) or re.search(r"(?<=\S)\.\s+[A-Za-z]", stripped):
         issues.append("定义须为一句")
     return issues
+
+
+def checked_commit(value):
+    """Return a card's optional, syntactically valid commit hash."""
+    match = CHECKED_COMMIT_RE.fullmatch(value)
+    return match[2].lower() if match else None
 
 
 def check_implementation(value, root):
@@ -214,6 +222,8 @@ def section_issues(name, section, root, deadline=None):
         problems.extend(check_definition(seen["定义"]))
     if "唯一实现" in seen:
         problems.extend(check_implementation(seen["唯一实现"], root))
+    if "核对" in seen and checked_commit(seen["核对"]) is None:
+        problems.append("核对须为 7–40 位十六进制提交号,可加反引号")
     for field in ("语义例外", "待收口"):
         field_items = items.get(field, []) if field in seen else None
         if field_items is None:

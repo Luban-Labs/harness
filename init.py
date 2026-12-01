@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """给一个项目装 harness。用法:python3 init.py <目标目录> [--no-skill]
+更新 vendored matt 原件:python3 init.py --update-matt
 
 先全量预检,任何冲突就一个字节都不写、退出 1;重复跑是安全的(已装好的部分原样保留)。
 装的东西:
   AGENTS.md(来自 templates/AGENTS.md;已有就保留,提示手动加路由行)+ CLAUDE.md 符号链接
-  docs/rules/harness.md(复制)、docs/rules/core-judgments.md(空的核心判断表;已有就保留)、docs/rules/architecture.md(空总图;已有就保留)、docs/decisions.md(空账本)、.scratch/.gitkeep
-  六个 hook 脚本(session_start.py、stop_guard.py、stop_evidence.py、judgment_twins.py、dictionary_updates.py、judgments.py)复制到 .claude/hooks/,.codex/hooks 做符号链接指过去
+  docs/rules/harness.md(复制)、docs/rules/core-judgments.md(空的核心判断表;已有就保留)、docs/rules/architecture.md(空总图;已有就保留)、.scratch/.gitkeep
+  六个 hook 脚本(session_start.py、stop_guard.py、stop_evidence.py、judgment_twins.py、doc_sync.py、judgments.py)复制到 .claude/hooks/,.codex/hooks 做符号链接指过去
   .claude/settings.json 与 .codex/hooks.json 追加 SessionStart / Stop 两条 hook,
   Claude 用 "$CLAUDE_PROJECT_DIR"/.claude/hooks/…,Codex 用 .codex/hooks/…(从项目根启动);已有配置只追加不改其他键
   .gitignore 追加 .scratch/.session
-  interview-me skill 复制到 .agents/skills/(Codex 扫这里),.claude/skills/interview-me 做符号链接(Claude 扫这里);--no-skill 跳过
+  vendor/matt/ 下的六个 skill 原样复制到 .agents/skills/,.claude/skills/ 做符号链接;--no-skill 跳过
 冲突的定义:同名文件已存在且内容不同,或该位置类型不对(该是链接的不是链接、链接指错)。处理冲突要人看 diff 后自己删,init 不覆盖。
 Codex 的 hook 要先被信任:init 会按 Codex 的算法算出两条信任条目并打印,追加到 ~/.codex/config.toml 即可;
 或者在目标目录进 codex 交互界面跑一次 /hooks。
@@ -20,15 +21,20 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from dsh.cc_hooks import trusted_project
 
 HARNESS = Path(__file__).resolve().parent
-HOOKS = ("session_start.py", "stop_guard.py", "stop_evidence.py", "judgment_twins.py", "dictionary_updates.py", "judgments.py")
-SKILL = "interview-me"
-LEDGER = "# 决策账本\n\n给人看的。不进路由表、不进任何注入;只追加。每条:背景、决定、为什么。\n"
+HOOKS = ("session_start.py", "stop_guard.py", "stop_evidence.py", "judgment_twins.py", "doc_sync.py", "judgments.py")
+MATT_UPSTREAM = "https://github.com/mattpocock/skills"
+MATT_VENDOR = Path("vendor/matt")
+MATT_SKILLS = ("grill-with-docs", "grilling", "domain-modeling", "to-spec", "to-tickets",
+               "setup-matt-pocock-skills")
+MATT_SETUP = "在项目里手敲 /setup-matt-pocock-skills,issue tracker 选本地 markdown"
 GITIGNORE_LINE = ".scratch/.session"
 CORE_JUDGMENTS = "docs/rules/core-judgments.md"
 CORE_MARKER = "<!-- 以上是空表"
@@ -113,9 +119,66 @@ def merge_hooks(path, prefix):
 
 def same_tree(a, b):
     cmp = filecmp.dircmp(a, b)
-    if cmp.left_only or cmp.right_only or cmp.diff_files or cmp.funny_files:
+    if cmp.left_only or cmp.right_only or cmp.common_funny:
+        return False
+    _, different, errors = filecmp.cmpfiles(a, b, cmp.common_files, shallow=False)
+    if different or errors:
         return False
     return all(same_tree(Path(a) / d, Path(b) / d) for d in cmp.common_dirs)
+
+
+def matt_skill_paths():
+    for name in MATT_SKILLS:
+        agent = f".agents/skills/{name}"
+        yield HARNESS / MATT_VENDOR / name, agent, f".claude/skills/{name}", f"../../{agent}"
+
+
+def update_matt():
+    vendor = HARNESS / MATT_VENDOR
+    with tempfile.TemporaryDirectory(prefix="harness-matt-clone-") as clone_tmp:
+        clone = Path(clone_tmp) / "skills"
+        subprocess.run(["git", "clone", "--depth", "1", MATT_UPSTREAM, str(clone)],
+                       check=True, capture_output=True, text=True, timeout=120)
+        commit = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"],
+                                check=True, capture_output=True, text=True, timeout=10).stdout.strip()
+        with tempfile.TemporaryDirectory(prefix=".matt-update-", dir=vendor.parent) as swap_tmp:
+            staging, backup = Path(swap_tmp) / "new", Path(swap_tmp) / "old"
+            staging.mkdir()
+            backup.mkdir()
+            for name in MATT_SKILLS:
+                candidates = list((clone / "skills").rglob(f"{name}/SKILL.md"))
+                if len(candidates) != 1:
+                    raise ValueError(f"上游须恰有一份 {name}/SKILL.md，找到 {len(candidates)} 份")
+                source = candidates[0].parent
+                if source.is_symlink() or any(path.is_symlink() for path in source.rglob("*")):
+                    raise ValueError(f"上游 {name} 含符号链接")
+                shutil.copytree(source, staging / name)
+            license_file = clone / "LICENSE"
+            if license_file.is_symlink() or not license_file.is_file():
+                raise ValueError("上游 LICENSE 缺失或类型不对")
+            shutil.copy2(license_file, staging / "LICENSE")
+            (staging / "SOURCE").write_text(f"{MATT_UPSTREAM}\n{commit}\n", encoding="utf-8")
+            replace_matt_files(vendor, staging, backup)
+    return commit
+
+
+def replace_matt_files(vendor, staging, backup):
+    """Publish the staged set, restoring originals if replacement is interrupted by an exception."""
+    installed, saved = [], []
+    try:
+        for name in (*MATT_SKILLS, "LICENSE", "SOURCE"):
+            target = vendor / name
+            if target.exists() or target.is_symlink():
+                target.rename(backup / name)
+                saved.append(name)
+            (staging / name).rename(target)
+            installed.append(name)
+    except BaseException:
+        for name in reversed(installed):
+            (vendor / name).rename(staging / name)
+        for name in reversed(saved):
+            (backup / name).rename(vendor / name)
+        raise
 
 
 class Plan:
@@ -154,6 +217,9 @@ class Plan:
 
     def copytree(self, src, rel):
         dst = self.t / rel
+        if src.is_symlink() or not src.is_dir():
+            self.conflicts.append(f"缺少 skill 源目录: {src}")
+            return
         if dst.is_symlink() or dst.exists():
             if dst.is_dir() and not dst.is_symlink() and same_tree(src, dst):
                 self.kept.append(rel + "/")
@@ -195,7 +261,6 @@ def build_plan(target, with_skill):
     p.copy(HARNESS / "docs" / "rules" / "harness.md", "docs/rules/harness.md")
     p.write_if_missing(CORE_JUDGMENTS, empty_core_judgments())
     p.write_if_missing(ARCHITECTURE, empty_architecture())
-    p.write_if_missing("docs/decisions.md", LEDGER)
     p.write_if_missing(".scratch/.gitkeep", "")
     for name in HOOKS:
         p.copy(HARNESS / ".claude" / "hooks" / name, f".claude/hooks/{name}")
@@ -213,15 +278,24 @@ def build_plan(target, with_skill):
     else:
         p.kept.append(".gitignore")
     if with_skill:
-        p.copytree(HARNESS / ".agents" / "skills" / SKILL, f".agents/skills/{SKILL}")
-        p.link(f".claude/skills/{SKILL}", f"../../.agents/skills/{SKILL}")
+        for source, agent, claude, target_link in matt_skill_paths():
+            p.copytree(source, agent)
+            p.link(claude, target_link)
     return p
 
 
 def main(argv):
+    if argv == ["--update-matt"]:
+        try:
+            commit = update_matt()
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"更新 matt skill 失败: {getattr(error, 'stderr', None) or error}", file=sys.stderr)
+            return 1
+        print(f"已更新 vendor/matt 至 {commit}")
+        return 0
     args = [a for a in argv if not a.startswith("-")]
     flags = {a for a in argv if a.startswith("-")}
-    if len(args) != 1 or flags & {"--help", "-h"}:
+    if len(args) != 1 or flags & {"--help", "-h", "--update-matt"}:
         print(__doc__)
         return 0 if flags & {"--help", "-h"} else 1
     target = Path(args[0]).resolve()
@@ -249,6 +323,8 @@ def main(argv):
         print("该项目尚未获 Claude Code 信任，DSH 调度器会跳过它的项目 hooks；先在目标目录完成 Claude Code 信任确认。")
     if not any(k.startswith("AGENTS.md") for k in plan.kept):
         print("然后打开 AGENTS.md 填全项目硬规则与路由表。")
+    if "--no-skill" not in flags:
+        print(MATT_SETUP)
     return 0
 
 

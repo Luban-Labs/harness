@@ -282,7 +282,7 @@ class HarnessTableTest(unittest.TestCase):
         "stop_guard": REPO / ".claude" / "hooks" / "stop_guard.py",
         "stop_evidence": REPO / ".claude" / "hooks" / "stop_evidence.py",
         "judgment_twins": REPO / ".claude" / "hooks" / "judgment_twins.py",
-        "dictionary_updates": REPO / ".claude" / "hooks" / "dictionary_updates.py",
+        "doc_sync": REPO / ".claude" / "hooks" / "doc_sync.py",
         "judgments": REPO / ".claude" / "hooks" / "judgments.py",
         "init": REPO / "init.py",
         "migrate_trellis": REPO / "migrate_trellis.py",
