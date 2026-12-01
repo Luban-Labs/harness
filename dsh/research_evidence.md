@@ -129,3 +129,12 @@
 - `CLAUDE_PROJECT_DIR` 的项目内使用方：`init.py` 安装命令、`migrate_trellis.py` 迁移命令、`docs/rules/harness.md` 安装段、`docs/decisions.md`；被安装的项目 settings 中 SessionStart/Stop 也引用它。Codex 相对路径配置在 `init.py`、迁移逻辑、测试与规则文档另有使用方。
 - 认领/接手前 8 位与看板：`docs/rules/harness.md` 的「开工与认领」、`.claude/hooks/session_start.py` 的 `session_matches/claim_state` 与「接手自」输出、`stop_guard.py` 导入、`tests/test_takeover_board.py` / `test_session_start.py` / `test_stop_proactive.py`。DSH 顶层 `session-<uuid>` 的前 8 位都为 `session-`，不能沿用原前缀作为身份判断或显示。
 - DSH 桥接的 `transcript_path:""` 和 `stop_hook_active:false` 不能满足现有 Stop 取证与循环保护；这些是源码事实，不代表已看到一次完整 DSH 动态转发。CC 的 `projectRoot` 在显式 projectConfigRoot、worktree 切换、非本地/远程运行时的实际值仍需针对目标会话验证；本报告不将其从当前工作目录或 git root 猜出。
+
+## harness 在 DSH 下的登记与限制(自 docs/rules/harness.md 挪来)
+
+- 登记:全局 `~/.dsh/hooks/claude-code.json` 给 SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、Stop、SubagentStart、SubagentStop 各登记一条 `python3 "<harness 仓库绝对路径>/dsh/cc_hooks.py"`;从 profile 的 `cordis.patch.yml` 删除 `projectDir` 后重启 DSH。调度器每事件现读 CC 用户设置、受 CC 信任记录控制的项目设置和启用插件,不在 DSH 配置手抄项目 hook。用户级配置由 owner 落盘,init 只打印说明与未信任提示。
+- 调度器传 `HARNESS_HOST=dsh`、绝对 `CLAUDE_PROJECT_DIR` 和额外日志路径,`transcript_path` 为空。项目 settings 取启动目录,local settings 可按 CC 检查归主树,信任键先查 canonical 根再查启动路径祖先;hook 项目目录取会话启动目录,不随 working_directory 改变。
+- 桥接没有 PermissionRequest、PostToolUseFailure、PreCompact、SessionEnd、StopFailure、Notification 事件,这些 CC hook 不能运行;启用的 preset 须能扫描 skill,只扫 `~/.dsh/skills` 的 preset 看不到项目 `.agents/skills`。
+- 认领:DSH 顶层会话 ID 为 `session-<UUID>`,`会话:` 写调度器注入的完整 ID;前缀匹配须含 `session-` 加至少 8 位 UUID;接手进展里的短 ID 保留 `session-` 再取 UUID 前 8 位。会话状态看经调度器注入的看板,直调没有日志索引时不标状态。
+- Stop:调度器按日志 `turn/start` 记录用户回合,强制继续触发的 UserPromptSubmit 不重置;同回合已阻塞后传 `stop_hook_active: true`,一回合最多一次,子代理不阻塞。
+- 取证只读调度器传来的 v4 zstd 日志(`~/.dsh/sessions/*/<完整 ID>/session.v4.jsonl.zstd`),只算 append 的 tool/result,另核 Bash 退出码与终止标记;用 Python ≥3.14 的 `compression.zstd` 只读解压,Python <3.14、版本不符或读不到时跳过依赖取证的提醒,不回显命令正文。
