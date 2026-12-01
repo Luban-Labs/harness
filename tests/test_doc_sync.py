@@ -218,19 +218,38 @@ class DocSyncTest(HookCase):
         self.assertIn("docs/design.md「Design」 → src/decision.py", stop)
         self.assertNotIn("lib/sub/external.py", stop)
 
-    def test_a_card_deletion_is_a_section_change_and_reverted_code_still_counts(self):
+    def test_a_card_deletion_is_a_section_change_and_reverted_code_is_ignored(self):
         self.write(TABLE, card("有删减的卡", extra="待删字") + card("无改动的卡"))
         self.write("src/decision.py", "def decide(): return 1\n")
         self.commit("initial")
         self.write("src/decision.py", "def decide(): return 2\n")
         self.commit("change")
-        self.write("src/decision.py", "def decide(): return 1\n")
-        self.commit("revert body")
         self.write(TABLE, card("有删减的卡") + card("无改动的卡"))
         self.commit("delete text from first card")
         output = self.stop()
         self.assertIn("无改动的卡", output)
         self.assertNotIn("有删减的卡", output)
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.commit("revert body")
+        reverted = self.stop()
+        self.assertNotIn("无改动的卡", reverted)
+        self.assertIn("有删减的卡", reverted)
+
+    def test_merged_content_change_still_triggers_review(self):
+        self.write(TABLE, card("合并判断"))
+        self.write("docs/design.md", "# Design\n`src/decision.py`\n")
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.commit("initial")
+        self.git("switch", "-qc", "side")
+        self.write("src/decision.py", "def decide(): return 2\n")
+        self.commit("side content change")
+        self.git("switch", "-q", "-")
+        self.write("other.txt", "main progress\n")
+        self.commit("unrelated main commit")
+        self.git("merge", "--no-ff", "-qm", "merge side change", "side")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertIn("合并判断", output)
+            self.assertIn("docs/design.md「Design」 → src/decision.py", output)
 
     def test_worktree_uses_its_own_git_history_and_main_task_archive(self):
         self.write(TABLE, card("分支判断"))
@@ -251,7 +270,9 @@ class DocSyncTest(HookCase):
         (linked / "src/decision.py").write_text("def decide(): return 1\n", encoding="utf-8")
         self.git("-C", str(linked), "commit", "-qam", "side revert")
         self.git("merge", "--no-ff", "-qm", "merge side history", "side")
-        self.assertIn("分支判断", self.stop())
+        merged = self.stop()
+        self.assertNotIn("分支判断", merged)
+        self.assertNotIn("docs/design.md", merged)
 
     def test_document_recheck_and_uncommitted_code_changes(self):
         self.write("docs/design.md", "# Design\n`src/decision.py`\n")
@@ -359,14 +380,230 @@ class DocSyncTest(HookCase):
     def test_bare_and_partial_paths_resolve_to_tracked_files(self):
         self.write("docs/design.md", "# Design\n`decision.py` 与 `src/decision.py:decide` 与 `lib/gone.py`\n")
         self.write("app/src/decision.py", "def decide(): return 1\n")
+        gone = self.write("pkg/lib/gone.py", "gone = 1\n")
         self.commit("initial")
         self.write("app/src/decision.py", "def decide(): return 2\n")
+        gone.unlink()
         self.commit("change referenced file")
         self.assertIn("docs/design.md「Design」 → app/src/decision.py", self.stop())
         result = self.lint()
-        missing = result.stdout.split("找不到的路径", 1)[1].split("\n\n", 1)[0]
+        missing = result.stdout.split("找不到的路径", 1)[1].split("\n读不了的文档", 1)[0]
         self.assertIn("lib/gone.py", missing)
         self.assertNotIn("decision.py", missing)
+
+    def test_missing_paths_only_reports_files_present_at_document_baseline(self):
+        self.write(TABLE, card("断链实现卡", "src/never_existed_impl.py") + card("删文件卡", "src/removed_full.py"))
+        self.write(
+            "docs/design.md",
+            "# Design\n"
+            "`src/removed_full.py` `removed_bare.py` `sub/removed_partial.py`\n"
+            "`GLOSSARY.md` `docs/decisions.md` `templates/AGENTS.md`\n"
+            "`secureapi.ext.eximbay.com/Gateway/krp/payment.jsp` `Chain.gql`\n",
+        )
+        self.write("docs/sibling.md", "# Sibling\n`src/removed_full.py`\n")
+        self.write("docs/rechecked.md", "# Rechecked\n`src/removed_full.py`\n")
+        full = self.write("src/removed_full.py", "x = 1\n")
+        bare = self.write("pkg/removed_bare.py", "y = 1\n")
+        partial = self.write("pkg/sub/removed_partial.py", "z = 1\n")
+        initial = self.commit("initial")
+        full.unlink()
+        bare.unlink()
+        partial.unlink()
+        after_delete = self.commit("delete cited files")
+        self.write("docs/rechecked.md", f"# Rechecked\n`src/removed_full.py`\n\n<!-- 核对: {after_delete[:8]} -->\n")
+        self.write("docs/uncommitted.md", "# Draft\n`src/removed_full.py` `never/here.py`\n")
+
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        cards = result.stdout.split("待核卡", 1)[1].split("\n文档漂移", 1)[0]
+        drift = result.stdout.split("文档漂移", 1)[1].split("\n文档核对无效", 1)[0]
+        self.assertIn("删文件卡 ← src/removed_full.py", cards)
+        self.assertIn("docs/design.md「Design」 → src/removed_full.py", drift)
+        missing = result.stdout.split("找不到的路径", 1)[1].split("\n读不了的文档", 1)[0]
+        for expected in (
+            f"{TABLE}「断链实现卡」 → src/never_existed_impl.py",
+            f"{TABLE}「删文件卡」 → src/removed_full.py",
+            "docs/design.md「Design」 → src/removed_full.py",
+            "docs/design.md「Design」 → removed_bare.py",
+            "docs/design.md「Design」 → sub/removed_partial.py",
+            "docs/sibling.md「Sibling」 → src/removed_full.py",
+        ):
+            self.assertIn(expected, missing)
+        for ignored in (
+            "GLOSSARY.md",
+            "docs/decisions.md",
+            "templates/AGENTS.md",
+            "secureapi.ext.eximbay.com",
+            "Chain.gql",
+            "docs/rechecked.md",
+            "docs/uncommitted.md",
+        ):
+            self.assertNotIn(ignored, missing)
+
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            with mock.patch.object(doc_sync, "tree_files", wraps=doc_sync.tree_files) as spy:
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    doc_sync.lint(self.root)
+                self.assertEqual([call.args[2] for call in spy.call_args_list], [initial, after_delete])
+            with mock.patch.object(doc_sync, "tree_files", side_effect=AssertionError("Stop must not scan trees")):
+                doc_sync.reminder(self.root, self.root, self.root)
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_deleted_or_renamed_bare_and_partial_citations_drift_without_extra_git_calls(self):
+        self.write(TABLE, card("根路径卡", "removed_bare.py"))
+        self.write(
+            "docs/design.md",
+            "# Design\n`removed_bare.py` `hooks/renamed_part.py` `src/decision.py`\n",
+        )
+        removed = self.write(".claude/hooks/removed_bare.py", "def run(): return 1\n")
+        self.write(".claude/hooks/renamed_part.py", "def part(): return 1\n")
+        self.write("src/decision.py", "def decide(): return 1\n")
+        self.commit("initial")
+        removed.unlink()
+        self.git("mv", ".claude/hooks/renamed_part.py", ".claude/hooks/renamed_v2.py")
+        self.commit("delete bare target and rename partial target")
+
+        stop = self.stop()
+        lint = self.lint()
+        self.assertEqual((lint.returncode, lint.stderr), (0, ""))
+        cards = lint.stdout.split("待核卡", 1)[1].split("\n文档漂移", 1)[0]
+        drift = lint.stdout.split("文档漂移", 1)[1].split("\n文档核对无效", 1)[0]
+        for expected in (
+            "docs/design.md「Design」 → removed_bare.py",
+            "docs/design.md「Design」 → hooks/renamed_part.py",
+        ):
+            self.assertIn(expected, stop)
+            self.assertIn(expected, drift)
+        self.assertNotIn("src/decision.py", stop)
+        self.assertNotIn("src/decision.py", drift)
+        self.assertNotIn("根路径卡", stop)
+        self.assertNotIn("根路径卡", cards)
+
+        sys.path.insert(0, str(HOOKS))
+        try:
+            import doc_sync
+
+            with mock.patch.object(doc_sync, "diff_content_paths", wraps=doc_sync.diff_content_paths) as spy:
+                doc_sync.reminder(self.root, self.root, self.root)
+                self.assertEqual(spy.call_count, 1)
+        finally:
+            sys.path.remove(str(HOOKS))
+
+    def test_deleted_tracked_symlink_is_reported_as_missing_citation(self):
+        self.write("AGENTS.md", "# Rules\n")
+        self.write("src/run.py", "def main(): return 0\n")
+        (self.root / "CLAUDE.md").symlink_to("AGENTS.md")
+        (self.root / "scripts").mkdir()
+        (self.root / "scripts/run.py").symlink_to("../src/run.py")
+        self.write("docs/design.md", "# Design\n`CLAUDE.md` `scripts/run.py`\n")
+        self.commit("initial")
+        before = self.lint()
+        self.assertEqual((before.returncode, before.stderr), (0, ""))
+        self.assertIn("找不到的路径（0）", before.stdout)
+
+        (self.root / "CLAUDE.md").unlink()
+        (self.root / "scripts/run.py").unlink()
+        self.commit("remove symlinks")
+        after = self.lint()
+        self.assertEqual((after.returncode, after.stderr), (0, ""))
+        missing = after.stdout.split("找不到的路径", 1)[1].split("\n读不了的文档", 1)[0]
+        drift = after.stdout.split("文档漂移", 1)[1].split("\n文档核对无效", 1)[0]
+        self.assertIn("docs/design.md「Design」 → CLAUDE.md", missing)
+        self.assertIn("docs/design.md「Design」 → scripts/run.py", missing)
+        self.assertIn("docs/design.md「Design」 → scripts/run.py", drift)
+        self.assertNotIn("CLAUDE.md", drift)
+
+    def test_chmod_only_change_is_ignored_while_add_edit_and_delete_still_count(self):
+        self.write(TABLE, card("权限判断", "src/script.py"))
+        self.write("docs/design.md", "# Design\n`src/script.py` `src/added.py`\n")
+        script = self.write("src/script.py", "def decide(): return 1\n")
+        self.commit("initial")
+
+        self.git("update-index", "--chmod=+x", "src/script.py")
+        self.git("commit", "-qm", "chmod only")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertNotIn("权限判断", output)
+            self.assertNotIn("src/script.py", output)
+
+        self.write("src/added.py", "added = 1\n")
+        self.commit("add cited file")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertIn("docs/design.md「Design」 → src/added.py", output)
+            self.assertNotIn("权限判断", output)
+
+        script.write_text("def decide(): return 2\n", encoding="utf-8")
+        self.git("add", "src/script.py")
+        self.git("update-index", "--chmod=-x", "src/script.py")
+        self.git("commit", "-qm", "edit content and drop exec bit")
+        edited = self.git("rev-parse", "HEAD")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertIn("权限判断", output)
+            self.assertIn("docs/design.md「Design」 → src/script.py", output)
+
+        self.write(TABLE, card("权限判断", "src/script.py", checked=f"- 核对: `{edited[:8]}`"))
+        self.write("docs/design.md", f"# Design\n`src/script.py` `src/added.py`\n\n<!-- 核对: {edited[:8]} -->\n")
+        self.commit("recheck after edit")
+        self.assertNotIn("权限判断", self.stop())
+        script.unlink()
+        self.commit("delete after recheck")
+        for output in (self.stop(), self.lint().stdout):
+            self.assertIn("权限判断", output)
+            self.assertIn("docs/design.md「Design」 → src/script.py", output)
+
+    def test_similar_modules_ignores_short_stubs_and_punctuation_only_lines(self):
+        for page in ("orders", "tickets"):
+            self.write(f"frontend/app/{page}/page.tsx", 'export { default } from "../page";\n')
+        brace_heavy = (
+            "export function helper(items: string[]) {\n"
+            "{\n"
+            "  const out = items.map((item) => {\n"
+            "    const trimmed = item.trim();\n"
+            "    const upper = trimmed.toUpperCase();\n"
+            "    return upper;\n"
+            "  }\n"
+            "  );\n"
+            "}\n"
+            "  const count = out.length;\n"
+            "  return count;\n"
+            "}\n"
+            "});\n"
+        )
+        for branch in ("a", "b"):
+            self.write(f"svc/{branch}/helper.ts", brace_heavy)
+        shared_body = (
+            "def parse_ticket(payload):\n"
+            "    raw = payload.get('ticket_id', '')\n"
+            "    cleaned = raw.strip().upper()\n"
+            "    if not cleaned:\n"
+            "        return None\n"
+            "    parts = cleaned.split('-')\n"
+            "    if len(parts) != 2:\n"
+            "        return None\n"
+        )
+        self.write("pkg/a/worker.py", shared_body + "    region = parts[0]\n    return region\n")
+        self.write("pkg/b/worker.py", shared_body + "    venue = parts[1]\n    return venue\n")
+        # Both >=8 alphanumeric lines, but only 7 shared lines (< SIMILAR_MIN_SHARED).
+        seven_shared = "\n".join(shared_body.splitlines()[:7]) + "\n"
+        self.write("low_shared/a/codec.py", seven_shared + "    return parts[0]\n")
+        self.write("low_shared/b/codec.py", seven_shared + "    return parts[1]\n")
+        # Both >=8 alphanumeric lines and 8 shared lines, but ratio 8 / (12 + 12) = 33% < 40%.
+        extra_a = "".join(f"    alpha_{i} = {i}\n" for i in range(4))
+        extra_b = "".join(f"    beta_{i} = {i}\n" for i in range(4))
+        self.write("low_ratio/a/adapter.py", shared_body + extra_a)
+        self.write("low_ratio/b/adapter.py", shared_body + extra_b)
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        similar = result.stdout.split("兄弟目录同名相似模块", 1)[1].split("\n文档字节", 1)[0]
+        self.assertIn("pkg/a/worker.py ↔ pkg/b/worker.py", similar)
+        self.assertNotIn("page.tsx", similar)
+        self.assertNotIn("helper.ts", similar)
+        self.assertNotIn("codec.py", similar)
+        self.assertNotIn("adapter.py", similar)
 
     def test_documents_naming_documents_or_symlinks_do_not_drift(self):
         self.write("docs/design.md", "# Design\n`docs/other.md` 与 `grilling` 与 `skills/grilling`\n")
@@ -389,11 +626,24 @@ class DocSyncTest(HookCase):
                        "```md\n`src/example.py`\n```\n")
         self.write("docs/judgments/orphan.md", "orphan\n")
         self.write("src/decision.py", "def decide(): return 1\n")
+        missing_src = self.write("src/missing.py", "stale = 1\n")
         self.commit("document behavior")
         self.write("src/decision.py", "def decide(): return 2\n")
         self.commit("change behavior")
+        missing_src.unlink()
+        duplicate = (
+            "def normalize_order(record):\n"
+            "    raw = record.get('code', '')\n"
+            "    cleaned = raw.strip().upper()\n"
+            "    if not cleaned:\n"
+            "        return None\n"
+            "    prefix = cleaned[:3]\n"
+            "    number = cleaned[3:].lstrip('0')\n"
+            "    tag = f'{prefix}-{number or 0}'\n"
+            "    return tag\n"
+        )
         for group in ("one", "two"):
-            self.write(f"{group}/util.py", "def use(value):\n    return value or 0\n")
+            self.write(f"{group}/util.py", duplicate)
         self.write("three/util.py", "OTHER = 1\n")
 
         output = self.stop()

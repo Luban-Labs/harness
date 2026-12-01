@@ -22,12 +22,14 @@ TIME_BUDGET = 1.5
 LINT_BUDGET = 30
 LIST_LIMIT = 3
 ARCHIVE_THRESHOLD = 5
+SIMILAR_MIN_SHARED = 8
 ARCHIVE = PurePosixPath(".scratch/archive")
 LINT_SUBJECT = "docs(lint):"
 DOCUMENT_CHECK = re.compile(r"\s*<!--\s*核对\s*[:：]\s*(.*?)\s*-->\s*")
 CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 HEADING = re.compile(r"^ {0,3}#{1,6}\s+(.+?)(?:\s+#+)?\s*$")
 PATH_NAME = re.compile(r"[\w./-]+")
+GLOB_META = frozenset("*?[]\\")
 FILE_SUFFIX = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}")
 
 
@@ -43,12 +45,11 @@ def git_text(root, deadline, *args):
     return value
 
 
-def path_history(root, deadline, revision, paths, *, first_parent=True):
-    """Read commit/path batches newest first, including changes that were later reverted."""
+def path_history(root, deadline, revision, paths):
+    """Read first-parent commit/path batches newest first."""
     if not paths or not revision:
         return []
-    traversal = "--first-parent" if first_parent else "--full-history"
-    output = git_text(root, deadline, "--literal-pathspecs", "log", traversal,
+    output = git_text(root, deadline, "--literal-pathspecs", "log", "--first-parent",
                       "--relative", "--diff-merges=first-parent", "--no-renames",
                       "--format=%x00%H", "--name-only", "-z", revision, "--", *sorted(paths))
     batches = []
@@ -122,16 +123,56 @@ def card_references(root, deadline, head, entries, table_history):
             for name, paths, stamp, declared in cards]
 
 
-def changed_since(root, deadline, head, references):
-    """Find cited paths changed in commits reachable from HEAD after each baseline."""
-    watched = defaultdict(set)
-    for base, paths in references:
+def diff_content_paths(root, deadline, base, head, specs):
+    """List paths between base and head whose content, presence, or file type differs."""
+    output = git_text(root, deadline, "diff", "--relative", "--raw", "--no-abbrev",
+                      "--no-renames", "-z", base, head, "--", *specs)
+    paths = set()
+    fields = iter(output.split("\0"))
+    for meta in fields:
         check_time(deadline)
-        if base and base != head:
-            watched[base].update(paths)
-    return {base: {path for _, changed in path_history(
-        root, deadline, f"{base}..{head}", paths, first_parent=False) for path in changed}
-        for base, paths in watched.items()}
+        if not meta:
+            continue
+        path = next(fields, "")
+        parts = meta.removeprefix(":").split()
+        if len(parts) < 5 or not path:
+            continue
+        src_mode, dst_mode, src_oid, dst_oid, status = parts[:5]
+        if src_oid != dst_oid or status != "M" or src_mode[:3] != dst_mode[:3]:
+            paths.add(path)
+    return paths
+
+
+def changed_since(root, deadline, head, literal_refs, suffix_refs=()):
+    """Find cited paths whose tree content differs between each baseline and HEAD."""
+    literal = defaultdict(set)
+    suffix = defaultdict(set)
+    for base, paths in literal_refs:
+        check_time(deadline)
+        if head and base and base != head and paths:
+            literal[base].update(paths)
+    for base, paths in suffix_refs:
+        check_time(deadline)
+        if head and base and base != head and paths:
+            suffix[base].update(paths)
+    changed = {}
+    for base in sorted(literal.keys() | suffix.keys()):
+        check_time(deadline)
+        specs = [f":(literal){path}" for path in sorted(literal[base] | suffix[base])]
+        for path in sorted(suffix[base]):
+            if PATH_NAME.fullmatch(path) and GLOB_META.isdisjoint(path):
+                specs.append(f":(glob)**/{path}")
+        diff_paths = diff_content_paths(root, deadline, base, head, specs)
+        by_name = defaultdict(list)
+        for name in diff_paths:
+            by_name[name.rsplit("/", 1)[-1]].append(name)
+        matched_suffix = set()
+        for ref in suffix[base]:
+            tail = "/" + ref
+            if ref in diff_paths or any(name.endswith(tail) for name in by_name.get(ref.rsplit("/", 1)[-1], ())):
+                matched_suffix.add(ref)
+        changed[base] = (literal[base] & diff_paths, matched_suffix)
+    return changed
 
 
 def tracked_files(root, deadline):
@@ -180,12 +221,12 @@ def document_references(root, text, deadline, tracked):
                     for name in found:
                         if (title, name) not in seen:
                             seen.add((title, name))
-                            references.append((title, name))
+                            references.append((title, name, True))
                     continue
             if (title, token) in seen or not (is_file or plausible):
                 continue
             seen.add((title, token))
-            references.append((title, token))
+            references.append((title, token, is_file))
     return references, stamp
 
 
@@ -230,9 +271,42 @@ def missing_file(root, path):
         return True
 
 
+def tree_files(root, deadline, commit):
+    """Index tracked files and symlinks under root in one commit by full path and basename."""
+    files, by_name = set(), defaultdict(list)
+    for item in git_text(root, deadline, "ls-tree", "-rz", commit).split("\0"):
+        check_time(deadline)
+        meta, _, name = item.partition("\t")
+        if meta.startswith(("100", "120")) and name:
+            files.add(name)
+            by_name[name.rsplit("/", 1)[-1]].append(name)
+    return files, by_name
+
+
+def missing_citations(root, deadline, documents, doc_bases):
+    """Find cited paths absent now that existed in their document's baseline commit."""
+    missing = []
+    trees = {}
+    for doc, (references, _) in documents.items():
+        base = doc_bases[doc]
+        if not base:
+            continue
+        for title, path, _ in references:
+            check_time(deadline)
+            if not missing_file(root, path):
+                continue
+            if base not in trees:
+                trees[base] = tree_files(root, deadline, base)
+            files, by_name = trees[base]
+            suffix = "/" + path
+            if path in files or any(name.endswith(suffix) for name in by_name.get(path.rsplit("/", 1)[-1], ())):
+                missing.append((doc, title, path))
+    return missing
+
+
 def document_checks(root, deadline):
     """Collect the same pending cards and document drift for intake and lint."""
-    entries, documents, missing, sizes, unreadable = [], {}, [], {}, []
+    entries, documents, sizes, unreadable = [], {}, {}, []
     tracked = tracked_files(root, deadline) if git_root(root, deadline) is not None else set()
     for relative in document_files(root, deadline):
         check_time(deadline)
@@ -260,25 +334,35 @@ def document_checks(root, deadline):
     table_history = [commit for commit, paths in history if CORE_TABLE in paths]
     card_refs = card_references(root, deadline, head, entries, table_history)
     doc_bases, invalid_docs = document_baselines(root, deadline, head, latest, documents)
-    changed = changed_since(root, deadline, head, [
-        *((base, paths) for _, paths, base, _ in card_refs),
-        *((doc_bases[doc], {path for _, path in refs}) for doc, (refs, _) in documents.items() if refs),
-    ])
+    changed = changed_since(
+        root,
+        deadline,
+        head,
+        [
+            *((base, paths) for _, paths, base, _ in card_refs),
+            *((doc_bases[doc], {path for _, path, resolved in refs if resolved and not path.endswith(".md")})
+              for doc, (refs, _) in documents.items() if refs),
+        ],
+        [
+            *((doc_bases[doc], {path for _, path, resolved in refs if not resolved and not path.endswith(".md")})
+              for doc, (refs, _) in documents.items() if refs),
+        ],
+    )
     drift = []
     for doc, (references, _) in documents.items():
-        for title, path in references:
+        exact, suffix = changed.get(doc_bases[doc], ((), ()))
+        for title, path, resolved in references:
             check_time(deadline)
-            if missing_file(root, path):
-                missing.append((doc, title, path))
             # Only code drifts a document; a document named by another has its own checks.
-            if not path.endswith(".md") and path in changed.get(doc_bases[doc], ()):
+            if not path.endswith(".md") and path in (exact if resolved else suffix):
                 drift.append((doc, title, path))
     cards = []
     for name, paths, base, invalid in card_refs:
-        touched = paths.intersection(changed.get(base, ()))
+        exact, _ = changed.get(base, ((), ()))
+        touched = paths.intersection(exact)
         if invalid or touched:
             cards.append((name, sorted(touched), invalid))
-    return cards, drift, invalid_docs, missing, sizes, entries, unreadable
+    return cards, drift, invalid_docs, documents, doc_bases, sizes, entries, unreadable
 
 
 def recent_archives(root, deadline):
@@ -303,7 +387,7 @@ def recent_archives(root, deadline):
 
 
 def similar_modules(root, deadline):
-    """Compare same-name source modules in separate directory branches by nonblank line overlap."""
+    """Compare same-name source modules in separate directory branches by alphanumeric line overlap."""
     if git_root(root, deadline) is None:
         return []
     groups = defaultdict(list)
@@ -322,15 +406,21 @@ def similar_modules(root, deadline):
         for path in paths:
             check_time(deadline)
             try:
-                lines[path] = Counter(line.strip() for line in read_no_follow(path).splitlines() if line.strip())
+                counts = Counter(
+                    stripped for line in read_no_follow(path).splitlines()
+                    if (stripped := line.strip()) and any(char.isalnum() for char in stripped)
+                )
             except (OSError, UnicodeError):
                 continue
+            if sum(counts.values()) >= SIMILAR_MIN_SHARED:
+                lines[path] = counts
         for left, right in combinations(lines, 2):
             check_time(deadline)
             if left.parent.is_relative_to(right.parent) or right.parent.is_relative_to(left.parent):
                 continue
+            shared = sum((lines[left] & lines[right]).values())
             total = sum(lines[left].values()) + sum(lines[right].values())
-            if total and 5 * sum((lines[left] & lines[right]).values()) >= 2 * total:
+            if shared >= SIMILAR_MIN_SHARED and 5 * shared >= 2 * total:
                 matches.append(f"{left.relative_to(root)} ↔ {right.relative_to(root)}")
     return matches
 
@@ -373,7 +463,8 @@ def reminder(cwd, root, task_root):
 
 def lint(root):
     deadline = time.monotonic() + LINT_BUDGET
-    cards, drift, invalid_docs, missing, sizes, entries, unreadable = document_checks(root, deadline)
+    cards, drift, invalid_docs, documents, doc_bases, sizes, entries, unreadable = document_checks(root, deadline)
+    missing = missing_citations(root, deadline, documents, doc_bases)
     shape, orphans = table_issues(root, entries=entries, deadline=deadline)
     absent = [(CORE_TABLE, name, path) for name, refs, _ in entries for path in dict(refs)
               if missing_file(root, path)]
