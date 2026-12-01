@@ -117,8 +117,15 @@ def changed_since(root, deadline, head, references):
         for base, paths in watched.items()}
 
 
-def cited_paths(root, document, deadline):
-    """Yield unique section/path references from inline Markdown code spans."""
+def tracked_files(root, deadline):
+    return {name for name in git_text(root, deadline, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0") if name}
+
+
+def cited_paths(root, document, deadline, tracked=frozenset()):
+    """Yield unique section/path references from inline Markdown code spans.
+
+    A bare or partial path (`judgments.py`, `hooks/judgments.py`) resolves to every tracked file it ends.
+    """
     title, seen = "", set()
     for line, fenced in markdown_fences(read_no_follow(document).splitlines()):
         check_time(deadline)
@@ -138,6 +145,15 @@ def cited_paths(root, document, deadline):
             plausible = PATH_NAME.fullmatch(token) and (
                 FILE_SUFFIX.fullmatch(path.suffix) or (len(parts) > 1 and (root / parts[0]).is_dir())
             )
+            if not path.is_file():
+                suffix = "/" + token
+                found = sorted(name for name in tracked if name.endswith(suffix))
+                if found:
+                    for name in found:
+                        if (title, name) not in seen:
+                            seen.add((title, name))
+                            yield title, name
+                    continue
             if (title, token) in seen or not (path.is_file() or plausible):
                 continue
             seen.add((title, token))
@@ -165,11 +181,12 @@ def document_checks(root, deadline):
     entries = (core_judgment_entries(root, deadline, text=read_no_follow(table))
                if not table.is_symlink() and table.is_file() else [])
     documents, missing, sizes = {}, [], {}
+    tracked = tracked_files(root, deadline) if git_root(root, deadline) is not None else set()
     for doc in document_files(root, deadline):
         relative = doc.relative_to(root).as_posix()
         sizes[relative] = doc.stat().st_size
         if relative != CORE_TABLE and not relative.startswith("docs/adr/"):
-            documents[relative] = list(cited_paths(root, doc, deadline))
+            documents[relative] = list(cited_paths(root, doc, deadline, tracked))
     head = (git(root, deadline, "rev-parse", "--verify", "HEAD") or "").strip()
     history = path_history(root, deadline, head, {CORE_TABLE, *documents})
     latest = {}
@@ -269,12 +286,14 @@ def reminder(cwd, root, task_root):
     archived = recent_archives(task_root, deadline)
     lines = []
     if cards:
-        lines.append(f"[harness] 待核卡（共 {len(cards)} 张）：" + "；".join(shown(card_line(card)) for card in cards[:LIST_LIMIT]))
+        lines.append(f"[harness] 待核卡(共 {len(cards)} 张):"
+                     + ";".join(shown(card_line(card)) for card in cards[:LIST_LIMIT]))
     if drift:
-        lines.append(f"[harness] 文档漂移（共 {len(drift)} 条）：" + "；".join(shown(citation_line(ref)) for ref in drift[:LIST_LIMIT]))
+        lines.append(f"[harness] 点名了改过文件的文档(共 {len(drift)} 条):"
+                     + ";".join(shown(citation_line(ref)) for ref in drift[:LIST_LIMIT]))
     if archived >= ARCHIVE_THRESHOLD:
-        lines.append(f"[harness] 文档 lint：上次 lint 以来新归档 {archived} 个 Task，"
-                     "运行 python3 .claude/hooks/doc_sync.py lint 并按文档 lint 流程收件。")
+        lines.append(f"[harness] 该跑文档 lint:上次 lint 以来新归档 {archived} 个 Task;归档后派一个代理照 "
+                     "docs/rules/harness.md「文档 lint」跑一轮,先跑 python3 .claude/hooks/doc_sync.py lint。")
     check_time(deadline)
     return "\n".join(lines)
 

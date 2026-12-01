@@ -65,7 +65,7 @@ class DocSyncTest(HookCase):
         self.commit("revise only the second card")
         output = self.stop()
         self.assertIn("收件两问", output)
-        self.assertIn("待核卡（共 1 张）", output)
+        self.assertIn("待核卡(共 1 张)", output)
         self.assertIn("未更新卡", output)
         self.assertNotIn("已经更新卡", output)
         self.write(TABLE, card("未更新卡", checked=f"- 核对: `{code_commit[:8]}`")
@@ -112,12 +112,24 @@ class DocSyncTest(HookCase):
         self.write("src/decision.py", "def decide(): return 1\n")
         self.commit("initial")
         self.write("src/decision.py", "def decide(): return 2\n")
-        self.assertNotIn("文档漂移", self.stop())
+        self.assertNotIn("点名了改过文件的文档", self.stop())
         self.commit("change referenced file")
-        self.assertIn("文档漂移（共 1 条）", self.stop())
+        self.assertIn("点名了改过文件的文档(共 1 条)", self.stop())
         self.write("docs/design.md", "# Design\n`src/decision.py` 已核对\n")
         self.commit("review the document")
-        self.assertNotIn("文档漂移", self.stop())
+        self.assertNotIn("点名了改过文件的文档", self.stop())
+
+    def test_bare_and_partial_paths_resolve_to_tracked_files(self):
+        self.write("docs/design.md", "# Design\n`decision.py` 与 `src/decision.py:decide` 与 `lib/gone.py`\n")
+        self.write("app/src/decision.py", "def decide(): return 1\n")
+        self.commit("initial")
+        self.write("app/src/decision.py", "def decide(): return 2\n")
+        self.commit("change referenced file")
+        self.assertIn("docs/design.md「Design」 → app/src/decision.py", self.stop())
+        result = self.lint()
+        missing = result.stdout.split("找不到的路径", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("lib/gone.py", missing)
+        self.assertNotIn("decision.py", missing)
 
     def test_stop_caps_each_list_and_lint_reports_full_rundown(self):
         self.write(TABLE, "".join(card(f"判断{i}") for i in range(4)) + card("断链卡", "src/gone.py"))
@@ -135,8 +147,8 @@ class DocSyncTest(HookCase):
         self.write("three/util.py", "OTHER = 1\n")
 
         output = self.stop()
-        self.assertIn("待核卡（共 4 张）", output)
-        self.assertIn("文档漂移（共 4 条）", output)
+        self.assertIn("待核卡(共 4 张)", output)
+        self.assertIn("点名了改过文件的文档(共 4 条)", output)
         self.assertNotIn("判断3", output)
         self.assertNotIn("docs/nested/c.md", output)
         result = self.lint()
