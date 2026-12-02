@@ -7,6 +7,7 @@ import os
 from datetime import datetime, timedelta
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -119,18 +120,25 @@ def project_roots(cwd):
 
 
 def task_scope(root, value):
-    """Validate Scope without letting it escape the Task root."""
+    """Validate a canonical, project-relative directory Scope."""
     trimmed = value.rstrip("/")
     parts = trimmed.split("/")
     if (not trimmed or value.startswith("/") or "\\" in value
-            or any(part in ("", ".", "..") for part in parts)):
-        raise ValueError("invalid Scope")
-    root = Path(root).resolve()
-    path = root.joinpath(*parts).resolve()
-    path.relative_to(root)
-    if path.exists() and not path.is_dir():
-        raise ValueError("Scope is not a directory")
-    return "/".join(parts) + "/", path
+            or any(part in ("", ".", "..", ".git") for part in parts)):
+        raise ValueError("非法 Scope")
+    root = path = Path(root).resolve()
+    for part in parts:
+        path /= part
+        path.relative_to(root)
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(mode):
+            raise ValueError("Scope 经过符号链接")
+        if not stat.S_ISDIR(mode):
+            raise ValueError("Scope 不是目录")
+    return trimmed + "/", path
 
 
 def spec_sections(lines):
@@ -380,8 +388,11 @@ def core_judgment_entries(root, deadline=None, *, text=None):
         if text is not None:
             scan(text.splitlines())
         else:
-            with (root / CORE_TABLE).open(encoding="utf-8") as stream:
-                scan(stream)
+            from judgments import inspect_project_file, read_no_follow
+
+            status, table = inspect_project_file(root, CORE_TABLE)
+            if status == "ok":
+                scan(read_no_follow(table).splitlines())
     except TimeoutError:
         raise
     except (OSError, UnicodeError, ValueError):
@@ -393,20 +404,16 @@ def core_judgment_entries(root, deadline=None, *, text=None):
 def core_judgments(root):
     """List concepts and missing implementation paths; failures drop only this optional line."""
     try:
+        from judgments import missing_file
         from stop_evidence import shown
 
+        root = Path(root).resolve()
         entries = core_judgment_entries(root)
         if not entries:
             return ""
         names = "、".join(shown(name) for name, _, _ in entries)
-        missing = []
-        for name, implementations, _ in entries:
-            for relative, _ in implementations:
-                try:
-                    (Path(root) / relative).stat()
-                except (FileNotFoundError, NotADirectoryError):
-                    missing.append(name)
-                    break
+        missing = [name for name, refs, _ in entries
+                   if any(missing_file(root, relative, raise_on_error=True) for relative, _ in refs)]
         result = (f"[harness] 核心判断表 {CORE_TABLE}:{names};"
                   "设计前先读 docs/rules/architecture.md 总图并查本表;"
                   "看哪节用 python3 .claude/hooks/judgments.py show <名>")

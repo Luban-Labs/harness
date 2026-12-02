@@ -660,6 +660,32 @@ class MigrateTrellisBlackBoxTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(snapshot(self.root), before)
 
+    def test_scope_rejects_backslash_before_writes_and_normalizes_posix_aliases(self):
+        args = ("--scope", "active-review=src/review/", "--date", FIXED_DATE, "--apply")
+        result = self.assert_rejected_without_writes("--scope", r"active-build=src\api", *args)
+        self.assertIn("Scope", result.stdout)
+
+        result = self.run_migrate("--scope", "active-build=./src//./build", *args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        spec = self.root / ".scratch/active-build/spec.md"
+        self.assertIn("Scope: src/build/", spec.read_text(encoding="utf-8").splitlines())
+        result = self.assert_rejected_without_writes("--scope", r"active-build=src\api", *args)
+        self.assertIn("Scope", result.stdout)
+
+    def test_split_routing_heading_is_repaired_and_never_counts_as_complete(self):
+        agents = self.root / "AGENTS.md"
+        split_heading = "# 项目规则\n\n##\n路由表\n"
+        agents.write_text(split_heading, encoding="utf-8")
+        self.apply_fixture()
+        fixed_table = template_routing_table()
+        self.assertIn(fixed_table, agents.read_text(encoding="utf-8"))
+        result = self.run_migrate(*self.migrate_args())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        agents.write_text(split_heading, encoding="utf-8")
+        result = self.assert_rejected_without_writes(*self.migrate_args("--apply"))
+        self.assertIn("完整性缺失: AGENTS.md 路由表", result.stdout)
+
     def test_source_and_destination_symlinks_cannot_escape_the_project(self):
         cases = ("source-file", "archive-parent", "scope")
         for case in cases:

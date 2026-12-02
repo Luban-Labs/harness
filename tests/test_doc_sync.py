@@ -168,6 +168,7 @@ class DocSyncTest(HookCase):
         docs = self.root / "docs"
         docs.symlink_to(outside, target_is_directory=True)
         self.assertNotIn("链接后面的卡", self.stop())
+        self.assertNotIn("链接后面的卡", self.run_session({"cwd": str(self.root)}))
         result = self.lint()
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertNotIn("链接后面的卡", result.stdout)
@@ -179,9 +180,24 @@ class DocSyncTest(HookCase):
         (inner / "core-judgments.md").write_text(text, encoding="utf-8")
         (docs / "rules").symlink_to(inner, target_is_directory=True)
         self.assertNotIn("链接后面的卡", self.stop())
+        self.assertNotIn("链接后面的卡", self.run_session({"cwd": str(self.root)}))
         result = self.lint()
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assertNotIn("链接后面的卡", result.stdout)
+
+    def test_directory_implementation_is_missing_in_session_start_and_lint(self):
+        self.write("src/decision.py", "def decide(): return 1\n")
+        (self.root / "alias.py").symlink_to("src/decision.py")
+        self.write(TABLE, (card("目录引用", "docs").replace("docs:decide", "docs:judge")
+                           + card("仓内文件链接", "alias.py")))
+        output = self.run_session({"cwd": str(self.root)})
+        context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("目录引用、仓内文件链接", context)
+        self.assertTrue(context.endswith(";唯一实现路径找不到:目录引用"), context)
+
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertIn(f"找不到的路径（1）\n  {TABLE}「目录引用」 → docs\n", result.stdout)
 
     def test_bad_citation_resolutions_keep_other_citations_in_the_same_document(self):
         self.write("docs/design.md", "# Design\n`loop.py` `unreadable.py` `malformed.py` `src/decision.py`\n")

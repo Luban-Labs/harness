@@ -162,6 +162,19 @@ def resolve_project_path(root, path):
     return ("ok", resolved) if resolved.is_relative_to(root) else ("outside", None)
 
 
+def missing_file(root, path, *, raise_on_error=False):
+    """Check whether a reference resolves to a regular file inside the project."""
+    try:
+        resolved = (root / path).resolve(strict=True)
+        return not resolved.is_relative_to(root) or not stat.S_ISREG(resolved.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, RuntimeError, ValueError):
+        if raise_on_error:
+            raise
+        return True
+
+
 def inspect_project_file(root, relative):
     """Identify an ordinary project file without following symlinks in any component."""
     relative = Path(relative)
@@ -341,7 +354,7 @@ def table_issues(root, entries=None, deadline=None):
 def edited_table_worktree(edits, roots, root, deadline):
     """Return (worktree, edited_root, target_rel) if this turn successfully edited core-judgments.md."""
     from session_start import CORE_TABLE
-    from stop_evidence import EDIT_TOOLS, locate
+    from stop_evidence import edit_paths, locate
 
     project = Path(root).resolve()
     base = next((path for path in roots if project.is_relative_to(path)), None)
@@ -351,10 +364,7 @@ def edited_table_worktree(edits, roots, root, deadline):
     target_rel = CORE_TABLE if prefix == "." else f"{prefix}/{CORE_TABLE}"
     for _, tool, data in edits:
         check_time(deadline)
-        paths = list(data) if tool == "FileChange" else [data.get(EDIT_TOOLS.get(tool))]
-        if tool == "FileChange":
-            paths.extend(change.get("move_path") for change in data.values() if isinstance(change, dict))
-        for value in paths:
+        for value, _, _ in edit_paths(tool, data):
             located = locate(value, roots)
             if located is not None and located[2] == target_rel:
                 worktree = located[1]
