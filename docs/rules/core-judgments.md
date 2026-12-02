@@ -140,10 +140,8 @@
 ## 项目内安全路径
 - 定义:项目根内、各段无软链的普通文件。
 - 唯一实现:待定
-- 语义例外:`migrate_trellis.py` 另拦 `.git` 且验链接允许叶软链。
-- 待收口:
-  - `_safe_without_follow`/`_safe_parents` 各判路径,缺失项、叶项及错误处理不同。
-  - `doc_sync:missing_file` 认仓内文件软链,`session_start:core_judgments` 还认目录且经仓外 `docs` 软链读表,`inspect_project_file` 均拒。
+- 语义例外:`migrate_trellis.py` 另拦 `.git` 且验链接允许叶软链;迁移的 `_safe_parents` 为创建只查父目录,`_safe_without_follow` 为验收查到末端,缺项由调用方解释。
+- 待收口:`doc_sync:missing_file` 认仓内文件软链,`session_start:core_judgments` 还认目录且经仓外 `docs` 软链读表,`inspect_project_file` 均拒。
 - 核对:`43e4d2e`
 
 ## 路由表定位
