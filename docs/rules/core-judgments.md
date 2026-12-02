@@ -11,9 +11,9 @@
 
 ## Scope
 - 定义:spec 头部 `Scope:` 指的项目根内代码目录,只决定「改了代码没补进展」的走查范围;写法不合法时整份 spec 解析失败。
-- 唯一实现:`.claude/hooks/session_start.py:task_scope`
+- 唯一实现:待定
 - 语义例外:无
-- 待收口:`migrate_trellis.py:_normalize_scope` 另写一份(多拦 `.git` 与符号链接,漏拦反斜杠)。
+- 待收口:`task_scope` 与 `migrate_trellis:_normalize_scope` 分叉:迁移拒 `.git`、软链及 `file/sub`(file 为普通文件),接受反斜杠、重复分隔符、`./a`、`a/./b`。
 - 核对:`43e4d2e`
 
 ## 认领
@@ -39,9 +39,9 @@
 
 ## hook 已登记
 - 定义:配置文件某事件下已有一条与 harness 要装的命令逐字相同的 command。
-- 唯一实现:`init.py:missing_hooks`
+- 唯一实现:`init.py:missing_hooks`、`init.py:HOOK_CONFIGS`
 - 语义例外:无
-- 待收口:Claude/Codex 配置路径与命令前缀对在 `init.py:build_plan` 与 `migrate_trellis.py:_plan_configs`、`_fully_migrated` 各写一份。
+- 待收口:无
 - 核对:`43e4d2e`
 
 ## spec 的节
@@ -90,9 +90,9 @@
 
 ## 本回合编辑
 - 定义:本会话及子代理在本回合内成功完成的文件编辑。
-- 唯一实现:`.claude/hooks/stop_evidence.py:turn_edits`
+- 唯一实现:待定
 - 语义例外:无
-- 待收口:`stop_evidence` 的 `edited_paths`(漏 `move_path`)、`edit_pieces`(漏 `NotebookEdit`)与 `judgments:edited_table_worktree` 各提路径。
+- 待收口:`edited_paths` 漏移动目标,`edit_pieces` 取移动目标但漏 `NotebookEdit`,`judgments:edited_table_worktree` 检查源和目标。
 - 核对:`43e4d2e`
 
 ## 核心判断表条目
@@ -127,30 +127,28 @@
 - 定义:当前 hook 进程由 DSH 调度器拉起(`HARNESS_HOST=dsh`)。
 - 唯一实现:`.claude/hooks/stop_evidence.py:dsh_host`
 - 语义例外:无
-- 待收口:`.claude/hooks/session_start.py:main` 两处内联判 `HARNESS_HOST == "dsh"` 绕开 `dsh_host`。
+- 待收口:无
 - 核对:`43e4d2e`
 
 ## 代码工作树根
 - 定义:包含给定目录的 git 代码工作树顶层目录。
 - 唯一实现:`.claude/hooks/stop_evidence.py:git_root`
 - 语义例外:`dsh/cc_hooks.py:git_roots` 直接读 `.git` 不起子进程,并同时返回主树。
-- 待收口:`.claude/hooks/judgment_twins.py:reminder` 内联跑 `git rev-parse --show-toplevel` 绕开 `git_root`。
+- 待收口:无
 - 核对:`43e4d2e`
 
 ## 项目内安全路径
 - 定义:项目根内、各段无软链的普通文件。
-- 唯一实现:`.claude/hooks/judgments.py:inspect_project_file`
+- 唯一实现:待定
 - 语义例外:`migrate_trellis.py` 另拦 `.git` 且验链接允许叶软链。
 - 待收口:
-  - `migrate_trellis` 的 `_safe_without_follow`/`_safe_parents` 另写两份
-  - `doc_sync:missing_file`、`session_start:core_judgments` 仍跟软链
+  - `_safe_without_follow`/`_safe_parents` 各判路径,缺失项、叶项及错误处理不同。
+  - `doc_sync:missing_file` 认仓内文件软链,`session_start:core_judgments` 还认目录且经仓外 `docs` 软链读表,`inspect_project_file` 均拒。
 - 核对:`43e4d2e`
 
 ## 路由表定位
 - 定义:按单行标题 `#{1,6} 路由表` 识别的路由表段(模板提取固定行,迁移补齐缺失行)。
-- 唯一实现:`init.py:fixed_routing_table`
+- 唯一实现:待定
 - 语义例外:无
-- 待收口:
-  - `migrate_trellis.py:_missing_routes` 另写一份单行正则
-  - `_transform_agents`、`_fully_migrated` 用整篇 `re.M` 正则(`\s+` 跨行)与逐行定位分叉
+- 待收口:`migrate_trellis.py:_transform_agents`、`_fully_migrated` 用整篇 `re.M` 正则(`\s+` 跨行),与 `init.py:routing_heading` 的逐行定位分叉。
 - 核对:`43e4d2e`

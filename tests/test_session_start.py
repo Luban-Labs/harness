@@ -3,6 +3,7 @@
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import time
@@ -45,6 +46,27 @@ class SessionStartTest(HookCase):
         self.assertEqual(self.board(), "")
         (self.root / ".scratch").rename(self.root / "elsewhere")
         self.assertEqual(self.run_session({"cwd": str(self.root)}), "")
+
+    def test_idle_entry_points_do_not_write_bytecode(self):
+        env = {**os.environ, "HOME": str(self.home)}
+        env.pop("PYTHONDONTWRITEBYTECODE", None)
+        env.pop("PYTHONPYCACHEPREFIX", None)
+        for mode in ("session-start", "board"):
+            with self.subTest(mode=mode):
+                project = self.root / mode
+                (project / ".scratch").mkdir(parents=True)
+                hooks = project / ".claude/hooks"
+                hooks.mkdir(parents=True)
+                shutil.copyfile(SESSION_START, hooks / SESSION_START.name)
+                shutil.copyfile(SESSION_START.with_name("stop_evidence.py"), hooks / "stop_evidence.py")
+                flags = ["--board", "--cwd", str(project)] if mode == "board" else []
+                result = subprocess.run(
+                    [sys.executable, str(hooks / SESSION_START.name), *flags],
+                    input="" if flags else json.dumps({"cwd": str(project)}),
+                    text=True, capture_output=True, cwd=project, env=env, timeout=60,
+                )
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertFalse((hooks / "__pycache__").exists())
 
     def test_claims_owner_active_ready_and_board_mode(self):
         progress = "- 10-22 12:00 done: 已查 | next: 你: 批准方案 | 别再试: 旧接口"
