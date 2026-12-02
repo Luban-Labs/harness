@@ -34,6 +34,8 @@ class DocSyncTest(HookCase):
         self.git("config", "core.hooksPath", os.devnull)
         self.write(".scratch/active/spec.md", f"Status: in-progress\n会话: {SESSION}\n\n"
                    "## 验收\n- [x] [我] 已验\n\n## 进展\n")
+        # A fixture under the source worktree must resolve its own lint root.
+        self.write(TABLE, "")
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.root, text=True,
@@ -151,6 +153,10 @@ class DocSyncTest(HookCase):
             sys.path.remove(str(HOOKS))
 
     def test_card_table_ignores_symlinked_parent_directories(self):
+        table = self.root / TABLE
+        table.unlink()
+        table.parent.rmdir()
+        table.parent.parent.rmdir()
         self.write("src/decision.py", "def decide(): return 1\n")
         first = self.commit("initial")
         self.write("src/decision.py", "def decide(): return 2\n")

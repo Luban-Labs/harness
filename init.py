@@ -31,6 +31,13 @@ from dsh.cc_hooks import trusted_project
 
 HARNESS = Path(__file__).resolve().parent
 HOOKS = ("session_start.py", "stop_guard.py", "stop_evidence.py", "judgment_twins.py", "doc_sync.py", "judgments.py")
+CODEX_HOOK_DIR = ".codex/hooks"
+CODEX_HOOK_CONFIG = CODEX_HOOK_DIR + ".json"
+HOOK_CONFIGS = (
+    (".claude/settings.json", '"$CLAUDE_PROJECT_DIR"/.claude/hooks'),
+    (CODEX_HOOK_CONFIG, CODEX_HOOK_DIR),
+)
+ROUTING_TABLE_TITLE = "路由表"
 MATT_UPSTREAM = "https://github.com/mattpocock/skills"
 MATT_VENDOR = Path("vendor/matt")
 MATT_SKILLS = ("grill-with-docs", "grilling", "domain-modeling", "to-spec", "to-tickets",
@@ -43,11 +50,14 @@ ARCHITECTURE = "docs/rules/architecture.md"
 ARCHITECTURE_MARKER = "<!-- 空总图到此为止 -->"
 
 
+def routing_heading(lines):
+    return next((i for i, line in enumerate(lines) if re.fullmatch(r"#{1,6}\s+路由表\s*", line)), None)
+
+
 def fixed_routing_table():
     """Extract the fixed harness routes from the installation template."""
     lines = (HARNESS / "templates/AGENTS.md").read_text(encoding="utf-8").splitlines()
-    heading = next((i for i, line in enumerate(lines)
-                    if re.fullmatch(r"#{1,6}\s+路由表\s*", line)), None)
+    heading = routing_heading(lines)
     if heading is None:
         raise ValueError("templates/AGENTS.md 缺少路由表")
     table = []
@@ -294,9 +304,9 @@ def build_plan(target, with_skill):
     p.write_if_missing(".scratch/.gitkeep", "")
     for name in HOOKS:
         p.copy(HARNESS / ".claude" / "hooks" / name, f".claude/hooks/{name}")
-    p.link(".codex/hooks", "../.claude/hooks")
-    p.config(".claude/settings.json", '"$CLAUDE_PROJECT_DIR"/.claude/hooks')
-    p.config(".codex/hooks.json", ".codex/hooks")
+    p.link(CODEX_HOOK_DIR, "../.claude/hooks")
+    for rel, prefix in HOOK_CONFIGS:
+        p.config(rel, prefix)
     gi = target / ".gitignore"
     if gi.is_symlink() or (gi.exists() and not gi.is_file()):
         p.conflicts.append(".gitignore 类型不对")
@@ -346,7 +356,7 @@ def main(argv):
     for k in plan.kept:
         print(f"  = {k}")
     print("Codex 侧还要信任这两条 hook。把下面追加到 ~/.codex/config.toml(或在该目录进 codex 跑一次 /hooks):")
-    for key, digest in codex_trust_entries(target / ".codex" / "hooks.json"):
+    for key, digest in codex_trust_entries(target / CODEX_HOOK_CONFIG):
         print(f'[hooks.state."{key}"]\ntrusted_hash = "{digest}"')
     print("DSH: 按 docs/rules/harness.md「安装与升级」配置全局 Claude Code hook 调度器。")
     if not trusted_project(target):

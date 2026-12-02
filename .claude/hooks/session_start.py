@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+sys.dont_write_bytecode = True
+
 
 READY_LIMIT = 5
 ACTIVE_LIMIT = 10
@@ -780,6 +782,8 @@ def new_task(args):
 
 
 def main():
+    from stop_evidence import dsh_host
+
     if "--board" in sys.argv[1:]:
         args = sys.argv[1:]
         as_json = args[1:2] == ["--json"]
@@ -794,9 +798,9 @@ def main():
             return
         _, root = project_roots(cwd)
         if root:
-            dsh_host = os.environ.get("HARNESS_HOST") == "dsh"
-            output = (json.dumps(board_json(root, session_id, dsh_host=dsh_host), ensure_ascii=False) if as_json
-                      else board(root, include_session=False, dsh_host=dsh_host))
+            is_dsh = dsh_host()
+            output = (json.dumps(board_json(root, session_id, dsh_host=is_dsh), ensure_ascii=False) if as_json
+                      else board(root, include_session=False, dsh_host=is_dsh))
             if output:
                 os.write(1, (output + "\n").encode("utf-8"))
         return
@@ -813,7 +817,7 @@ def main():
     _, root = project_roots(cwd)
     if root is None:
         return
-    is_dsh = os.environ.get("HARNESS_HOST") == "dsh"
+    is_dsh = dsh_host()
     allow_own = not is_dsh or (
         "dsh_parent_session_id" in payload and payload["dsh_parent_session_id"] is None
         and DSH_SESSION.fullmatch(session_id) is not None

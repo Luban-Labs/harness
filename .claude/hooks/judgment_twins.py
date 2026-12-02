@@ -173,7 +173,7 @@ def reminder(payload, cwd, root):
     Raises TimeoutError or subprocess.TimeoutExpired once the time budget is spent; the
     caller then drops the reminder.
     """
-    from stop_evidence import dsh_host, git, shown, worktree_roots
+    from stop_evidence import dsh_host, git_root, shown, worktree_roots
 
     from session_start import CORE_TABLE, core_judgments
 
@@ -181,10 +181,9 @@ def reminder(payload, cwd, root):
     if not isinstance(transcript, str) or not transcript or not Path(transcript).is_file():
         return None
     deadline = time.monotonic() + TIME_BUDGET
-    top = (git(cwd, deadline, "rev-parse", "--show-toplevel") or "").strip()
-    if not top:
+    top = git_root(cwd, deadline)
+    if top is None:
         return None
-    top = Path(top).resolve()
     roots = worktree_roots(top, deadline)
     lines = []
     for path, relative, name in new_functions(payload, roots, deadline):

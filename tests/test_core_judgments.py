@@ -1,6 +1,7 @@
 """Core-judgment table: the SessionStart concept line, install, migration, and harness's own table."""
 
 import ast
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -276,41 +277,112 @@ class SharedSpecReadingTest(HookCase):
         self.assertIn("进展最后一行超过 200 字", self.stop())
 
 
+def string_literals(node, function=None):
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        function = node.name
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        yield function, node
+    for child in ast.iter_child_nodes(node):
+        yield from string_literals(child, function)
+
+
+def defined_symbols(tree):
+    names = {node.name for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign):
+            targets = statement.targets
+        elif isinstance(statement, ast.AnnAssign):
+            targets = [statement.target]
+        else:
+            continue
+        names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return names
+
+
 class HarnessTableTest(unittest.TestCase):
-    MODULES = {
-        "session_start": REPO / ".claude" / "hooks" / "session_start.py",
-        "stop_guard": REPO / ".claude" / "hooks" / "stop_guard.py",
-        "stop_evidence": REPO / ".claude" / "hooks" / "stop_evidence.py",
-        "judgment_twins": REPO / ".claude" / "hooks" / "judgment_twins.py",
-        "doc_sync": REPO / ".claude" / "hooks" / "doc_sync.py",
-        "judgments": REPO / ".claude" / "hooks" / "judgments.py",
-        "init": REPO / "init.py",
-        "migrate_trellis": REPO / "migrate_trellis.py",
-        "cc_hooks": REPO / "dsh" / "cc_hooks.py",
-    }
+    @classmethod
+    def setUpClass(cls):
+        paths = list((REPO / ".claude/hooks").rglob("*.py"))
+        for directory, folders, files in os.walk(REPO):
+            folders[:] = [name for name in folders
+                          if not name.startswith(".") and name not in {"tests", "vendor", "__pycache__"}]
+            paths.extend(Path(directory) / name for name in files if name.endswith(".py"))
+        cls.trees = {path.relative_to(REPO).as_posix(): ast.parse(path.read_text(encoding="utf-8"))
+                     for path in sorted(paths)}
+
+    def assert_literal_owner(self, owners, matches, exceptions=()):
+        self.assertLessEqual(owners, self.trees.keys())
+        allowed = Counter(exceptions)
+        duplicates = []
+        for path, tree in self.trees.items():
+            if path in owners:
+                continue
+            for function, node in string_literals(tree):
+                if not matches(node.value):
+                    continue
+                key = (path, function, node.value)
+                if allowed[key]:
+                    allowed[key] -= 1
+                else:
+                    duplicates.append(f"{path}:{node.lineno} {node.value!r}")
+        self.assertEqual(duplicates, [])
+
+    def test_hook_config_pairs_have_one_owner(self):
+        self.assert_literal_owner(
+            {"init.py"},
+            lambda value: (".codex/hooks" in value or "CLAUDE_PROJECT_DIR" in value
+                           or re.search(r"(?:^|/)\.codex/?$", value)),
+            exceptions=(
+                # The Stop source scan excludes this directory. DSH sets and expands the host variable.
+                (".claude/hooks/stop_evidence.py", None, ".codex"),
+                ("dsh/cc_hooks.py", "run_command", "CLAUDE_PROJECT_DIR"),
+                ("dsh/cc_hooks.py", "run_command", "CLAUDE_PROJECT_DIR"),
+            ),
+        )
+
+    def test_dsh_host_is_only_read_in_stop_evidence(self):
+        self.assert_literal_owner(
+            {".claude/hooks/stop_evidence.py", "dsh/cc_hooks.py"},
+            lambda value: value == "HARNESS_HOST",
+        )
+
+    def test_git_worktree_root_is_only_queried_in_stop_evidence(self):
+        self.assert_literal_owner(
+            {".claude/hooks/stop_evidence.py"}, lambda value: "--show-toplevel" in value,
+        )
+
+    def test_single_line_route_heading_pattern_has_one_owner(self):
+        multiline = r"^#{1,6}\s+路由表\s*$"
+        self.assert_literal_owner(
+            {"init.py"}, lambda value: "路由表" in value,
+            exceptions=(
+                # 判断表「路由表定位」待收口: 两个 re.M 调用接受跨行标题。
+                ("migrate_trellis.py", "_transform_agents", multiline),
+                ("migrate_trellis.py", "_fully_migrated", multiline),
+            ),
+        )
 
     def test_each_unique_implementation_exists_once(self):
-        defined = {
-            name: {node.name for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-                   if isinstance(node, ast.FunctionDef)}
-            for name, path in self.MODULES.items()
-        }
+        defined = {path: defined_symbols(tree) for path, tree in self.trees.items()}
         text = (REPO / TABLE).read_text(encoding="utf-8")
         concepts = re.findall(r"^## (.+)$", text, flags=re.M)
-        implementations = re.findall(r"^- 唯一实现:\s*`([^`]+):(\w+)`", text, flags=re.M)
+        implementations = re.findall(r"^- 唯一实现:[ \t]*(.+)$", text, flags=re.M)
         self.assertEqual(len(implementations), len(concepts))
-        modules_by_path = {path.relative_to(REPO).as_posix(): name for name, path in self.MODULES.items()}
-        for relative, function in implementations:
-            self.assertIn(relative, modules_by_path)
-            module = modules_by_path[relative]
-            with self.subTest(function=f"{module}.{function}"):
-                self.assertIn(function, defined[module])
-                self.assertEqual([name for name, names in defined.items()
-                                  if name != module and function in names], [])
+        for value in implementations:
+            if value == "待定":
+                continue
+            refs = re.findall(r"`([^`]+):(\w+)`", value)
+            self.assertTrue(refs, value)
+            for relative, symbol in refs:
+                with self.subTest(implementation=f"{relative}:{symbol}"):
+                    self.assertIn(relative, defined)
+                    self.assertIn(symbol, defined[relative])
+                    self.assertEqual([path for path, names in defined.items()
+                                      if path != relative and symbol in names], [])
         for copy in ("task_scope", "read_tasks", "spec_kind", "spec_sections", "section_lines", "ready_to_close",
                      "excluded_dir", "session_records", "turn_boundary", "table_issues", "core_judgment_entries"):
-            self.assertNotIn(copy, defined["stop_guard"])
-        self.assertNotIn("core_judgment_entries", defined["judgments"])
+            self.assertNotIn(copy, defined[".claude/hooks/stop_guard.py"])
+        self.assertNotIn("core_judgment_entries", defined[".claude/hooks/judgments.py"])
 
     def test_harness_table_passes_judgments_check(self):
         result = subprocess.run(

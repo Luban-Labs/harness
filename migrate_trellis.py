@@ -42,7 +42,7 @@ PLATFORM_DIRS = (
     ".claude/skills",
     ".agents/skills",
     ".codex/agents",
-    ".codex/hooks",
+    init.CODEX_HOOK_DIR,
     ".dsh/skills",
 )
 STATUS_DEST = {
@@ -251,10 +251,10 @@ def _safe_without_follow(root, path, *, allow_leaf_link=False):
 
 
 def _missing_routes(text, routing_table):
-    """Return (insert line index, fixed rows) the first 路由表 of text lacks, matched by the 读 cell."""
+    """Return (insert line index, fixed rows) the first routing table lacks, matched by the 读 cell."""
     table = [line for line in routing_table.splitlines() if line.startswith("|")]
     lines = text.split("\n")
-    heading = next((i for i, line in enumerate(lines) if re.fullmatch(r"#{1,6}\s+路由表\s*", line)), None)
+    heading = init.routing_heading(lines)
     if heading is None:
         return 0, []
     start = heading + 1
@@ -559,20 +559,20 @@ def _plan_platform(plan):
         if not base.is_symlink() and not base.exists():
             continue
         if base.is_symlink():
-            if rel_text == ".codex/hooks" and os.readlink(base) == "../.claude/hooks":
+            if rel_text == init.CODEX_HOOK_DIR and os.readlink(base) == "../.claude/hooks":
                 continue
             plan.conflict(f"平台目录是符号链接: {rel_text}")
             continue
         if not base.is_dir():
             plan.conflict(f"平台路径不是目录: {rel_text}")
             continue
-        exact = LEGACY_SCRIPTS if rel_text in (".claude/hooks", ".codex/hooks") else set()
-        if rel_text == ".codex/hooks":
+        exact = LEGACY_SCRIPTS if rel_text in (".claude/hooks", init.CODEX_HOOK_DIR) else set()
+        if rel_text == init.CODEX_HOOK_DIR:
             children = sorted(base.iterdir(), key=lambda p: p.name)
             for child in children:
                 if not (_contains_trellis(child.name) or child.name in exact):
                     plan.conflict(
-                        f".codex/hooks 含未识别项，无法安全换成链接: {child.name}"
+                        f"{init.CODEX_HOOK_DIR} 含未识别项，无法安全换成链接: {child.name}"
                     )
             selected = [p for p in children
                         if _contains_trellis(p.name) or p.name in exact]
@@ -583,7 +583,7 @@ def _plan_platform(plan):
         for src in selected:
             if _validate_moved_tree(src, plan):
                 plan.move(src, plan.root / ARCHIVE / "platform" / src.relative_to(plan.root))
-        if rel_text == ".codex/hooks":
+        if rel_text == init.CODEX_HOOK_DIR:
             plan.rmdir(base)
 
 
@@ -656,29 +656,26 @@ def _replace_with_archive(plan, path, content):
 
 def _plan_configs(plan):
     final_codex = None
-    for rel, prefix in (
-        (Path(".claude/settings.json"), '"$CLAUDE_PROJECT_DIR"/.claude/hooks'),
-        (Path(".codex/hooks.json"), ".codex/hooks"),
-    ):
+    for rel, prefix in init.HOOK_CONFIGS:
         path = plan.root / rel
         if not plan._safe_parents(path):
             continue
         if path.is_symlink() or (path.exists() and not path.is_file()):
-            plan.conflict(f"配置路径类型冲突: {rel.as_posix()}")
+            plan.conflict(f"配置路径类型冲突: {rel}")
             continue
         try:
             raw = path.read_text(encoding="utf-8") if path.is_file() else None
         except (OSError, UnicodeError) as exc:
-            plan.conflict(f"无法读取 {rel.as_posix()}: {exc}")
+            plan.conflict(f"无法读取 {rel}: {exc}")
             continue
-        data = _clean_hooks_json(raw, rel.as_posix(), plan)
+        data = _clean_hooks_json(raw, rel, plan)
         if data is not None:
             try:
                 desired = _merged_json(data, prefix)
             except (OSError, ValueError, TypeError, KeyError) as exc:
-                plan.conflict(f"无法合并 {rel.as_posix()}: {exc}")
+                plan.conflict(f"无法合并 {rel}: {exc}")
                 continue
-            if rel == Path(".codex/hooks.json"):
+            if rel == init.CODEX_HOOK_CONFIG:
                 final_codex = desired
             _replace_with_archive(plan, path, desired)
 
@@ -737,7 +734,7 @@ def _plan_text_files(plan):
     try:
         routing_table = init.fixed_routing_table()
     except (OSError, UnicodeError, ValueError) as exc:
-        plan.conflict(f"无法从 templates/AGENTS.md 读取固定路由表: {exc}")
+        plan.conflict(f"无法从 templates/AGENTS.md 读取固定{init.ROUTING_TABLE_TITLE}: {exc}")
         return
     agents = plan.root / "AGENTS.md"
     if agents.is_symlink() or (agents.exists() and not agents.is_file()):
@@ -862,7 +859,7 @@ def _plan_install(plan):
         plan.conflict("CLAUDE.md 已存在且不是符号链接")
     else:
         plan.link(claude, "AGENTS.md")
-    codex_hooks = plan.root / ".codex/hooks"
+    codex_hooks = plan.root / init.CODEX_HOOK_DIR
     if plan._safe_parents(codex_hooks):
         plan.link(codex_hooks, "../.claude/hooks")
 
@@ -883,7 +880,7 @@ def _fully_migrated(root):
             problems.append(rel.as_posix())
     links = [
         (Path("CLAUDE.md"), "AGENTS.md"),
-        (Path(".codex/hooks"), "../.claude/hooks"),
+        (Path(init.CODEX_HOOK_DIR), "../.claude/hooks"),
     ]
     for source, agent, claude_skill, link_target in init.matt_skill_paths():
         skill = root / agent
@@ -904,17 +901,14 @@ def _fully_migrated(root):
                      and path.is_symlink() and os.readlink(path) == target)
         if not valid:
             problems.append(f"{rel.as_posix()} -> {target}")
-    for rel, prefix in (
-        (Path(".claude/settings.json"), '"$CLAUDE_PROJECT_DIR"/.claude/hooks'),
-        (Path(".codex/hooks.json"), ".codex/hooks"),
-    ):
+    for rel, prefix in init.HOOK_CONFIGS:
         path = root / rel
         try:
             if (not _safe_without_follow(root, path) or path.is_symlink()
                     or not path.is_file() or init.missing_hooks(path, prefix)):
-                problems.append(rel.as_posix())
+                problems.append(rel)
         except (OSError, ValueError, TypeError, KeyError):
-            problems.append(rel.as_posix())
+            problems.append(rel)
     agents = root / "AGENTS.md"
     if (not _safe_without_follow(root, agents) or not agents.is_file()
             or agents.is_symlink()):
@@ -924,7 +918,7 @@ def _fully_migrated(root):
             text = agents.read_text(encoding="utf-8")
             if (not re.search(r"^#{1,6}\s+路由表\s*$", text, re.M)
                     or _missing_routes(text, init.fixed_routing_table())[1]):
-                problems.append("AGENTS.md 路由表")
+                problems.append(f"AGENTS.md {init.ROUTING_TABLE_TITLE}")
         except (OSError, UnicodeError, ValueError):
             problems.append("AGENTS.md")
     for rel in (Path(init.ARCHITECTURE), Path(init.CORE_JUDGMENTS), Path(".scratch/.gitkeep")):
@@ -948,7 +942,7 @@ def _trust_entries(root, final_codex_json):
         path = Path(temp) / "hooks.json"
         path.write_text(final_codex_json, encoding="utf-8")
         entries = init.codex_trust_entries(path)
-    prefix = str(root / ".codex/hooks.json")
+    prefix = str(root / init.CODEX_HOOK_CONFIG)
     return [(prefix + key[key.find(":"):], digest) for key, digest in entries]
 
 
