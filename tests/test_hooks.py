@@ -3,8 +3,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from hook_support import STOP_GUARD, HookCase
 
@@ -510,6 +512,144 @@ class HookBlackBoxTest(HookCase):
                     }
                 )
                 self.assertEqual(self.run_stop(), "")
+
+    def codex_move(self, old, new, kind="item_completed"):
+        completed = time.time_ns()
+        return {"type": "event_msg", "timestamp": self.stamp(completed), "payload": {
+            "type": kind, "completed_at_ms": completed // 1_000_000,
+            "item": {"type": "FileChange", "changes": {
+                str(old): {"type": "update", "move_path": str(new), "unified_diff": ""},
+            }},
+        }}
+
+    def test_codex_move_blocks_stop_if_either_endpoint_is_in_scope(self):
+        for source, destination in (("src", "src"), ("src", "other"), ("other", "src"), ("other", "other")):
+            with self.subTest(source=source, destination=destination):
+                self.reset_root()
+                _, spec = self.make_task("scoped", scope="src/")
+                scope = self.root / "src"
+                scope.mkdir()
+                old = self.root / source / "old.py"
+                new = self.root / destination / "new.py"
+                old.parent.mkdir(exist_ok=True)
+                new.parent.mkdir(exist_ok=True)
+                old.write_text("moved = True\n", encoding="utf-8")
+                base = time.time_ns() - 3_000_000_000
+                self.set_mtime(old, base)
+                self.set_mtime(scope, base)
+                self.set_mtime(spec, base + 1_000_000_000)
+                old.rename(new)
+                self.assertEqual(list(scope.iterdir()), [new] if new.parent == scope else [])
+                self.assertLess(new.stat().st_mtime_ns, spec.stat().st_mtime_ns)
+                self.assertEqual(scope.stat().st_mtime_ns > spec.stat().st_mtime_ns, "src" in (source, destination))
+                self.transcript(self.codex_move(old, new, "item_started"))
+                self.assertEqual(self.run_stop(), "")
+                row = self.codex_move(old, new)
+                self.transcript(row)
+                output = self.run_stop()
+                if "src" in (source, destination):
+                    self.assertTrue(output, "Stop missed the completed move touching Scope")
+                    self.assert_block(output, "scoped")
+                else:
+                    self.assertEqual(output, "")
+                self.set_mtime(spec, (row["payload"]["completed_at_ms"] + 1) * 1_000_000)
+                self.assertEqual(self.run_stop(), "")
+
+    def test_codex_move_resolves_scope_aliases_and_skips_invalid_paths(self):
+        _, spec = self.make_task("scoped", scope="src/")
+        src = self.root / "src"
+        src.mkdir()
+        other = self.root.parent / "outside-project"
+        other.mkdir()
+        (self.root / "external-alias").symlink_to(other, target_is_directory=True)
+        (self.root / "internal-alias").symlink_to(src, target_is_directory=True)
+        project_alias = self.root.parent / "project-alias"
+        project_alias.symlink_to(self.root, target_is_directory=True)
+        old, new = src / "old.py", src / "new.py"
+        old.write_text("moved = True\n", encoding="utf-8")
+        base = time.time_ns() - 3_000_000_000
+        self.set_mtime(old, base)
+        self.set_mtime(spec, base + 1_000_000_000)
+        old.rename(new)
+        invalid = [self.codex_move(path, other / "target.py") for path in (
+            src / "bad\x00.py", src / ("x" * 300) / "old.py", Path("src/old.py"),
+            self.root / "external-alias/old.py",
+        )]
+        for alias in (project_alias / "src", self.root / "internal-alias"):
+            with self.subTest(alias=str(alias)):
+                self.transcript(self.codex_move(alias / old.name, alias / new.name))
+                output = self.run_stop()
+                self.assertTrue(output, "Stop missed an alias resolving inside Scope")
+                self.assert_block(output, "scoped")
+        with self.subTest("invalid paths alone"):
+            self.transcript(*invalid)
+            self.assertEqual(self.run_stop(), "")
+        with self.subTest("invalid paths followed by a valid move"):
+            self.transcript(*invalid, self.codex_move(old, new))
+            output = self.run_stop()
+            self.assertTrue(output, "Stop lost the valid move after an invalid path")
+            self.assert_block(output, "scoped")
+
+    def test_legacy_reminder_skips_transcripts_when_scope_mtimes_are_old(self):
+        _, spec, code, _ = self.stop_fixture()
+        scope = code.parent
+        base = time.time_ns() - 3_000_000_000
+        self.set_mtime(code, base)
+        self.set_mtime(spec, base + 100)
+        self.set_mtime(scope, base + 100)
+        with mock.patch.dict(sys.modules):
+            sys.path.insert(0, str(STOP_GUARD.parent))
+            try:
+                import stop_evidence
+                import stop_guard
+
+                with mock.patch.object(stop_evidence, "evidence_sources", return_value=[]) as sources:
+                    stop_guard.legacy_reminder(self.stop_payload(), self.root, self.root, [(spec, scope)])
+                    sources.assert_not_called()
+                    self.set_mtime(scope, base + 101)
+                    stop_guard.legacy_reminder(self.stop_payload(), self.root, self.root, [(spec, scope)])
+                    sources.assert_called_once()
+
+                nonmove = self.codex_move(code, code)
+                nonmove["payload"]["item"]["changes"][str(code)]["move_path"] = None
+                transcript = self.transcript(
+                    *self.claude_call("Read", {"file_path": str(code)}, base + 200, base + 300),
+                    nonmove, self.codex_move(code.with_name("old.py"), code),
+                )
+                with mock.patch.object(stop_evidence.json, "loads", wraps=json.loads) as loads:
+                    result = stop_guard.legacy_reminder(self.stop_payload(transcript), self.root, self.root,
+                                                        [(spec, scope)])
+                self.assertIn("本轮有代码改动", result)
+                loads.assert_called_once()
+            finally:
+                sys.path.remove(str(STOP_GUARD.parent))
+
+    def test_codex_move_from_removed_parent_uses_latest_existing_ancestor(self):
+        for intermediate in ("sub", "build"):
+            with self.subTest(intermediate=intermediate):
+                self.reset_root()
+                _, spec = self.make_task("scoped", scope="src/")
+                src = self.root / "src"
+                old = src / intermediate / "nested" / "old.py"
+                new = self.root / "other/new.py"
+                old.parent.mkdir(parents=True)
+                new.parent.mkdir()
+                old.write_text("moved = True\n", encoding="utf-8")
+                base = time.time_ns() - 3_000_000_000
+                self.set_mtime(old, base)
+                self.set_mtime(spec, base + 1_000_000_000)
+                old.rename(new)
+                old.parent.rmdir()
+                old.parent.parent.rmdir()
+                self.assertEqual(list(src.iterdir()), [])
+                self.assertGreater(src.stat().st_mtime_ns, spec.stat().st_mtime_ns)
+                self.transcript(self.codex_move(old, new))
+                output = self.run_stop()
+                if intermediate == "sub":
+                    self.assertTrue(output, "Stop missed the move from a removed directory")
+                    self.assert_block(output, "scoped")
+                else:
+                    self.assertEqual(output, "")
 
     def test_codex_exec_js_input_names_file_in_window(self):
         _, _, unused, base = self.stop_fixture()

@@ -20,12 +20,13 @@ from dataclasses import dataclass
 from datetime import date, datetime
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import tempfile
 
 import init
+from dsh.cc_hooks import hook_module
 
 
 HARNESS = Path(__file__).resolve().parent
@@ -250,13 +251,9 @@ def _safe_without_follow(root, path, *, allow_leaf_link=False):
     return True
 
 
-def _missing_routes(text, routing_table):
+def _missing_routes(lines, heading, routing_table):
     """Return (insert line index, fixed rows) the first routing table lacks, matched by the 读 cell."""
     table = [line for line in routing_table.splitlines() if line.startswith("|")]
-    lines = text.split("\n")
-    heading = init.routing_heading(lines)
-    if heading is None:
-        return 0, []
     start = heading + 1
     while start < len(lines) and not lines[start].strip():
         start += 1
@@ -415,31 +412,6 @@ def _spec(task_root, source_rel, status, title, scope, migration_date, clock, fi
             " | next: 按 prd.md 继续 | 别再试: 无"
         )
     return "\n".join(lines) + "\n"
-
-
-def _normalize_scope(root, raw, plan):
-    candidate = Path(raw)
-    if (not raw or candidate == Path(".") or candidate.is_absolute()
-            or any(p in ("", ".", "..") for p in candidate.parts)
-            or ".git" in candidate.parts):
-        plan.conflict(f"非法 Scope: {raw!r}")
-        return None
-    current = root
-    for part in candidate.parts:
-        current = current / part
-        if current.is_symlink():
-            plan.conflict(f"Scope 经过符号链接: {raw}")
-            return None
-        if current.exists() and not current.is_dir():
-            plan.conflict(f"Scope 不是目录: {raw}")
-            return None
-    try:
-        current.resolve().relative_to(root)
-    except ValueError:
-        plan.conflict(f"Scope 越出项目: {raw}")
-        return None
-    normalized = candidate.as_posix().rstrip("/") + "/"
-    return normalized
 
 
 def _plan_tasks(plan, trellis, scopes, migration_date, clock):
@@ -718,12 +690,13 @@ def _transform_agents(text, plan, routing_table):
             text = after
         else:
             text = ""
-    if not re.search(r"^#{1,6}\s+路由表\s*$", text, re.M):
+    lines = text.split("\n")
+    heading = init.routing_heading(lines)
+    if heading is None:
         text = text.rstrip() + ("\n\n" if text.strip() else "") + routing_table
     else:
-        index, rows = _missing_routes(text, routing_table)
+        index, rows = _missing_routes(lines, heading, routing_table)
         if rows:
-            lines = text.split("\n")
             text = "\n".join(lines[:index] + rows + lines[index:])
     if text and not text.endswith("\n"):
         text += "\n"
@@ -915,9 +888,9 @@ def _fully_migrated(root):
         problems.append("AGENTS.md")
     else:
         try:
-            text = agents.read_text(encoding="utf-8")
-            if (not re.search(r"^#{1,6}\s+路由表\s*$", text, re.M)
-                    or _missing_routes(text, init.fixed_routing_table())[1]):
+            lines = agents.read_text(encoding="utf-8").split("\n")
+            heading = init.routing_heading(lines)
+            if heading is None or _missing_routes(lines, heading, init.fixed_routing_table())[1]:
                 problems.append(f"AGENTS.md {init.ROUTING_TABLE_TITLE}")
         except (OSError, UnicodeError, ValueError):
             problems.append("AGENTS.md")
@@ -948,6 +921,16 @@ def _trust_entries(root, final_codex_json):
 
 def build_plan(root, scopes, migration_date, clock):
     plan = MigrationPlan(root)
+    normalized_scopes = {}
+    if scopes:
+        task_scope = hook_module("session_start").task_scope
+        for task, raw in scopes.items():
+            try:
+                normalized_scopes[task], _ = task_scope(root, PurePosixPath(raw).as_posix())
+            except (OSError, ValueError) as exc:
+                plan.conflict(f"{exc}: {raw!r}")
+        if plan.conflicts:
+            return plan, None
     trellis = root / ".trellis"
     if trellis.is_symlink():
         plan.conflict(".trellis 是符号链接")
@@ -965,11 +948,6 @@ def build_plan(root, scopes, migration_date, clock):
         plan.conflict(".trellis 不是目录")
         return plan, None
 
-    normalized_scopes = {}
-    for task, raw in scopes.items():
-        normalized = _normalize_scope(root, raw, plan)
-        if normalized is not None:
-            normalized_scopes[task] = normalized
     task_roots = _plan_tasks(plan, trellis, normalized_scopes, migration_date, clock)
     _plan_trellis_remainder(plan, trellis, task_roots)
     _plan_platform(plan)

@@ -339,10 +339,17 @@ class SessionStartTest(HookCase):
         self.assertEqual(data["waiting"], [{"task": "a", "event": "上架", "item": "上架: 看A"}])
 
     def test_bad_header_and_scope_are_individual_errors(self):
+        (self.root / "file").write_text("not a directory", encoding="utf-8")
+        (self.root / "alias").symlink_to(".scratch", target_is_directory=True)
+        (self.root / "dangling").symlink_to("absent", target_is_directory=True)
         for text in ("Status: ready-for-agent\nno colon\n", "Status: invalid\n",
                      "Status: in-progress\nScope: ../other\n",
                      "Status: in-progress\nScope: /absolute\n",
-                     "Status: in-progress\nScope: src//bad\n"):
+                     "Status: in-progress\nScope: src//bad\n",
+                     "Status: in-progress\nScope: src/.git/objects\n",
+                     "Status: in-progress\nScope: alias/sub\n",
+                     "Status: in-progress\nScope: dangling\n",
+                     "Status: in-progress\nScope: file/sub\n"):
             with self.subTest(text=text):
                 spec = self.spec("bad", text)
                 with self.assertRaises(ValueError):

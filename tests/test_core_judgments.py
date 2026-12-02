@@ -75,6 +75,27 @@ class ConceptLineTest(HookCase):
                    "## 同场\n- 唯一实现:`existing.py:same`\n")
         self.assertEqual(self.context().splitlines()[-1], LINE + ";唯一实现路径找不到:同区")
 
+    def test_concept_line_loads_no_doc_lint_or_second_session_start(self):
+        self.ready()
+        self.table("## 同区\n- 唯一实现:`gone.py:same`\n## 同场\n")
+        probe = """import runpy
+import sys
+from pathlib import Path
+
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+runpy.run_path(sys.argv[0], run_name="__main__")
+assert "judgments" in sys.modules
+assert not {"doc_sync", "judgment_twins", "session_start"} & sys.modules.keys()
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", probe, str(SESSION_START)],
+            input=json.dumps({"cwd": str(self.root)}), text=True, capture_output=True,
+            cwd=self.root, env={**os.environ, "HOME": str(self.home)}, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("唯一实现路径找不到:同区", result.stdout)
+
     def test_only_backticked_repository_relative_implementation_paths_are_checked(self):
         self.ready()
         self.table("## 同区\n- 唯一实现:gone.py:same\n"
@@ -282,8 +303,11 @@ def string_literals(node, function=None):
         function = node.name
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         yield function, node
+    docstring = (node.body[0] if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                 and ast.get_docstring(node) is not None else None)
     for child in ast.iter_child_nodes(node):
-        yield from string_literals(child, function)
+        if child is not docstring:
+            yield from string_literals(child, function)
 
 
 def defined_symbols(tree):
@@ -297,6 +321,14 @@ def defined_symbols(tree):
             continue
         names.update(target.id for target in targets if isinstance(target, ast.Name))
     return names
+
+
+def called_symbols(tree, name):
+    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name)
+    calls = [node.func for node in ast.walk(function) if isinstance(node, ast.Call)]
+    return {node.id for node in calls if isinstance(node, ast.Name)} | {
+        node.attr for node in calls if isinstance(node, ast.Attribute)
+    }
 
 
 class HarnessTableTest(unittest.TestCase):
@@ -327,6 +359,9 @@ class HarnessTableTest(unittest.TestCase):
                     duplicates.append(f"{path}:{node.lineno} {node.value!r}")
         self.assertEqual(duplicates, [])
 
+    def assert_symbol_owner(self, path, symbol):
+        self.assertEqual([name for name, tree in self.trees.items() if symbol in defined_symbols(tree)], [path])
+
     def test_hook_config_pairs_have_one_owner(self):
         self.assert_literal_owner(
             {"init.py"},
@@ -351,16 +386,57 @@ class HarnessTableTest(unittest.TestCase):
             {".claude/hooks/stop_evidence.py"}, lambda value: "--show-toplevel" in value,
         )
 
-    def test_single_line_route_heading_pattern_has_one_owner(self):
-        multiline = r"^#{1,6}\s+路由表\s*$"
+    def test_scope_validation_has_one_owner(self):
+        owner = ".claude/hooks/session_start.py"
+        self.assert_symbol_owner(owner, "task_scope")
+        errors = ("非法 Scope", "Scope 经过符号链接", "Scope 不是目录")
         self.assert_literal_owner(
-            {"init.py"}, lambda value: "路由表" in value,
-            exceptions=(
-                # 判断表「路由表定位」待收口: 两个 re.M 调用接受跨行标题。
-                ("migrate_trellis.py", "_transform_agents", multiline),
-                ("migrate_trellis.py", "_fully_migrated", multiline),
-            ),
+            {owner}, lambda value: value.startswith(errors),
         )
+        for path, caller in (
+            ("migrate_trellis.py", "build_plan"),
+            (".claude/hooks/stop_guard.py", "task_reminder"),
+            (owner, "read_task"),
+        ):
+            with self.subTest(caller=caller):
+                self.assertIn("task_scope", called_symbols(self.trees[path], caller))
+
+    def test_edit_paths_have_one_owner(self):
+        owner = ".claude/hooks/stop_evidence.py"
+        self.assert_symbol_owner(owner, "edit_paths")
+        self.assert_literal_owner({owner}, lambda value: value.strip('"') in {"move_path", "NotebookEdit", "FileChange"})
+        self.assertEqual({function for function, node in string_literals(self.trees[owner])
+                          if node.value.strip('"') == "move_path"}, {None})
+        for path, caller in (
+            (owner, "edited_paths"), (owner, "edit_pieces"), (owner, "transcript_evidence"),
+            (owner, "dsh_edited_paths"), (owner, "dsh_transcript_evidence"),
+            (".claude/hooks/judgments.py", "edited_table_worktree"),
+        ):
+            with self.subTest(caller=caller):
+                self.assertIn("edit_paths", called_symbols(self.trees[path], caller))
+
+    def test_project_file_inspection_and_reference_existence_have_one_owner_each(self):
+        session_start = ".claude/hooks/session_start.py"
+        doc_sync = ".claude/hooks/doc_sync.py"
+        self.assert_symbol_owner(".claude/hooks/judgments.py", "inspect_project_file")
+        self.assert_symbol_owner(".claude/hooks/judgments.py", "missing_file")
+        direct_checks = {"open", "read_bytes", "read_text", "stat", "lstat", "is_file", "exists"}
+        for path, caller, required in (
+            (session_start, "core_judgment_entries", "inspect_project_file"),
+            (session_start, "core_judgments", "missing_file"),
+            (doc_sync, "lint", "missing_file"),
+        ):
+            with self.subTest(caller=caller):
+                names = called_symbols(self.trees[path], caller)
+                self.assertIn(required, names)
+                self.assertEqual(names & direct_checks, set())
+
+    def test_routing_heading_has_one_owner(self):
+        self.assert_symbol_owner("init.py", "routing_heading")
+        self.assert_literal_owner({"init.py"}, lambda value: "路由表" in value)
+        for caller in ("_transform_agents", "_fully_migrated"):
+            with self.subTest(caller=caller):
+                self.assertIn("routing_heading", called_symbols(self.trees["migrate_trellis.py"], caller))
 
     def test_each_unique_implementation_exists_once(self):
         defined = {path: defined_symbols(tree) for path, tree in self.trees.items()}

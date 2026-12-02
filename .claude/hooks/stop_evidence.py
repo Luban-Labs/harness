@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -19,6 +20,9 @@ GIT_VALUES = {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
               "--super-prefix", "--config-env"}
 EDIT_TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path",
               "NotebookEdit": "notebook_path"}
+FILE_CHANGE = "FileChange"
+MOVE_PATH = "move_path"
+MOVE_PATH_TOKEN = re.compile(rf'"{MOVE_PATH}"\s*:\s*"')
 TURN_BUDGET = 8 * 1024 * 1024
 CODE_SUFFIXES = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"}
 COMMAND_TOOLS = {"exec", "exec_command", "shell", "local_shell_call", "write_stdin", "js"}
@@ -277,18 +281,29 @@ def codex_command(payload):
     return [shell_words(raw)]
 
 
+def edit_paths(tool, data):
+    """Yield (path, change, move role) from one edit, before any session or worktree filter."""
+    if tool == FILE_CHANGE:
+        for source, change in data.items():
+            target = change.get(MOVE_PATH) if isinstance(change, dict) else None
+            moved = isinstance(target, str) and bool(target) and target != source
+            if isinstance(source, str):
+                yield source, change, "source" if moved else None
+            if moved:
+                yield target, change, "destination"
+    else:
+        path = data.get(EDIT_TOOLS.get(tool))
+        if isinstance(path, str):
+            yield path, data, None
+
+
 def edited_paths(path, tail=None):
     """Collect absolute paths written by successful edit tools or Codex FileChange.
 
     With tail, read only the last that many bytes, starting at the next full line.
     """
-    edited = set()
-    for _, tool, data in successful_edits(path, tail)[0]:
-        if tool == "FileChange":
-            edited.update(change for change in data if isinstance(change, str))
-        elif isinstance(data.get(EDIT_TOOLS[tool]), str):
-            edited.add(data[EDIT_TOOLS[tool]])
-    return {Path(value).resolve() for value in edited if Path(value).is_absolute()}
+    return {Path(value).resolve() for _, tool, data in successful_edits(path, tail)[0]
+            for value, _, _ in edit_paths(tool, data) if Path(value).is_absolute()}
 
 
 def session_records(transcript):
@@ -368,8 +383,8 @@ def worktree_roots(cwd, deadline):
 
 def edit_pieces(tool, data):
     """Yield (path, old, new); None means use that file's HEAD text."""
-    if tool == "FileChange":
-        for path, change in data.items():
+    for path, change, role in edit_paths(tool, data):
+        if tool == FILE_CHANGE:
             if not isinstance(change, dict):
                 continue
             kind = change.get("type")
@@ -380,15 +395,16 @@ def edit_pieces(tool, data):
             elif kind == "update" and isinstance(change.get("unified_diff"), str):
                 lines = change["unified_diff"].splitlines()
                 old = "\n".join(line[1:] for line in lines if line.startswith("-") and not line.startswith("---"))
-                new = "\n".join(line[1:] for line in lines if line.startswith("+") and not line.startswith("+++"))
-                yield change.get("move_path") or path, old, new
-    elif tool in ("Edit", "MultiEdit"):
-        changes = [data] if tool == "Edit" else data.get("edits")
-        for change in changes if isinstance(changes, list) else ():
-            if isinstance(change, dict):
-                yield data.get("file_path"), change.get("old_string"), change.get("new_string")
-    elif tool == "Write" and isinstance(data.get("content"), str):
-        yield data.get("file_path"), None, data["content"]
+                new = "" if role == "source" else "\n".join(
+                    line[1:] for line in lines if line.startswith("+") and not line.startswith("+++"))
+                yield path, old, new
+        elif tool in ("Edit", "MultiEdit"):
+            changes = [change] if tool == "Edit" else change.get("edits")
+            for piece in changes if isinstance(changes, list) else ():
+                if isinstance(piece, dict):
+                    yield path, piece.get("old_string"), piece.get("new_string")
+        elif tool == "Write" and isinstance(change.get("content"), str):
+            yield path, None, change["content"]
 
 
 def turn_boundary(row):
@@ -421,7 +437,7 @@ def successful_edits(path, tail=None, turn=False, deadline=None):
     holds no boundary); without turn the second value is None. Past a monotonic deadline,
     raise TimeoutError.
     """
-    tokens = ('"tool_use"', '"tool_result"', '"FileChange"') + (
+    tokens = ('"tool_use"', '"tool_result"', f'"{FILE_CHANGE}"') + (
         ('"stop_hook_summary"', '"turn_duration"', '"task_started"') if turn else ())
     calls = {}
     done = set()
@@ -472,9 +488,9 @@ def successful_edits(path, tail=None, turn=False, deadline=None):
             if (isinstance(payload, dict) and row.get("type") == "event_msg"
                     and payload.get("type") == "item_completed"):
                 item = payload.get("item")
-                if (isinstance(item, dict) and item.get("type") == "FileChange"
+                if (isinstance(item, dict) and item.get("type") == FILE_CHANGE
                         and isinstance(item.get("changes"), dict)):
-                    order.append((stamp, "FileChange", item["changes"]))
+                    order.append((stamp, FILE_CHANGE, item["changes"]))
     # A call id seen twice keeps its last input, listed once where it was first called.
     listed = set()
     edits = []
@@ -487,17 +503,45 @@ def successful_edits(path, tail=None, turn=False, deadline=None):
     return edits, (start if turn else None)
 
 
-def transcript_evidence(path, spec_mtime, candidates):
+def move_path_in_scope(value, scope_dirs):
+    """Match a move endpoint by its nearest existing, recently changed directory."""
+    path = Path(value)
+    if not path.is_absolute():
+        return False
+    parent = ancestor = path.parent.resolve()
+    while True:
+        try:
+            mode = ancestor.stat().st_mode
+        except FileNotFoundError:
+            if excluded_dir(ancestor.name) or ancestor == ancestor.parent:
+                return False
+            ancestor = ancestor.parent
+        else:
+            if not stat.S_ISDIR(mode) or ancestor not in scope_dirs:
+                return False
+            break
+    try:
+        mode = (parent / path.name).lstat().st_mode
+    except FileNotFoundError:
+        return True
+    return not (stat.S_ISLNK(mode) or stat.S_ISDIR(mode))
+
+
+def transcript_evidence(path, spec_mtime, candidates, scope_dirs):
     if path.stat().st_mtime_ns <= spec_mtime:
         return False
     claude_calls = {}
     claude_results = {}
     codex_calls = {}
     codex_results = {}
+    file_change_token = f'"{FILE_CHANGE}"'
+    tokens = ('"tool_use"', '"tool_result"', '"call_id"', file_change_token)
     with path.open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
-            if not any(token in line for token in ('"tool_use"', '"tool_result"',
-                                                  '"call_id"', '"FileChange"')):
+            if candidates:
+                if not any(token in line for token in tokens):
+                    continue
+            elif file_change_token not in line or not MOVE_PATH_TOKEN.search(line):
                 continue
             try:
                 row = json.loads(line)
@@ -507,6 +551,31 @@ def transcript_evidence(path, spec_mtime, candidates):
                 continue
             stamp = time_ns(row.get("timestamp"))
             if stamp is None:
+                continue
+            payload = row.get("payload")
+            if (row.get("type") == "event_msg" and isinstance(payload, dict)
+                    and payload.get("type") == "item_completed"):
+                item = payload.get("item")
+                completed = payload.get("completed_at_ms")
+                if (isinstance(item, dict) and item.get("type") == FILE_CHANGE
+                        and not isinstance(completed, bool)
+                        and isinstance(completed, (int, str))):
+                    try:
+                        completed_ns = int(completed) * 1_000_000
+                    except ValueError:
+                        continue
+                    changes = item.get("changes")
+                    if completed_ns > spec_mtime and isinstance(changes, dict):
+                        for value, _, role in edit_paths(FILE_CHANGE, changes):
+                            try:
+                                if role is None:
+                                    if candidates and candidate_path(value, candidates) is not None:
+                                        return True
+                                elif scope_dirs and move_path_in_scope(value, scope_dirs):
+                                    return True
+                            except (OSError, RuntimeError, ValueError):
+                                continue
+            if not candidates:
                 continue
             if row.get("type") in ("assistant", "user"):
                 message = row.get("message")
@@ -523,30 +592,16 @@ def transcript_evidence(path, spec_mtime, candidates):
                         name = item.get("name")
                         data = item.get("input")
                         if name in EDIT_TOOLS and isinstance(data, dict):
-                            claude_calls[call_id] = ("edit", data.get(EDIT_TOOLS[name]), stamp)
+                            paths = [value for value, _, _ in edit_paths(name, data)]
+                            claude_calls[call_id] = ("edit", paths, stamp)
                         elif name == "Bash" and isinstance(data, dict):
                             claude_calls[call_id] = ("command", data.get("command"), stamp)
                     elif row["type"] == "user" and item.get("type") == "tool_result":
                         call_id = item.get("tool_use_id")
                         if isinstance(call_id, str):
                             claude_results[call_id] = (stamp, item.get("is_error") is not True)
-            payload = row.get("payload")
             if not isinstance(payload, dict):
                 continue
-            if row.get("type") == "event_msg" and payload.get("type") == "item_completed":
-                item = payload.get("item")
-                completed = payload.get("completed_at_ms")
-                if (isinstance(item, dict) and item.get("type") == "FileChange"
-                        and not isinstance(completed, bool)
-                        and isinstance(completed, (int, str))):
-                    try:
-                        completed_ns = int(completed) * 1_000_000
-                    except ValueError:
-                        continue
-                    changes = item.get("changes")
-                    if completed_ns > spec_mtime and isinstance(changes, dict):
-                        if any(candidate_path(change, candidates) is not None for change in changes):
-                            return True
             kind = payload.get("type")
             call_id = payload.get("call_id")
             if not isinstance(call_id, str):
@@ -562,7 +617,7 @@ def transcript_evidence(path, spec_mtime, candidates):
             continue
         end, success = result
         if kind == "edit":
-            if success and end > spec_mtime and candidate_path(value, candidates) is not None:
+            if success and end > spec_mtime and any(candidate_path(edit, candidates) is not None for edit in value):
                 return True
         elif command_evidence(value, start, end, candidates):
             return True
@@ -746,12 +801,12 @@ def dsh_calls(path, tail=None, turn=False, deadline=None):
             if success:
                 commands.append((start, end, arguments.get("command")))
         elif success:
-            key = "notebook_path" if name == "notebook_edit" else "file_path"
+            tool = {"write": "Write", "edit": "Edit", "multi_edit": "MultiEdit",
+                    "notebook_edit": "NotebookEdit"}[name]
             arguments = dict(arguments)
             if isinstance(path_value, str) and path_value:
-                arguments[key] = path_value
-            edits.append((start, {"write": "Write", "edit": "Edit", "multi_edit": "MultiEdit",
-                                  "notebook_edit": "NotebookEdit"}[name], arguments))
+                arguments[EDIT_TOOLS[tool]] = path_value
+            edits.append((start, tool, arguments))
     return edits, commands, turn_start
 
 
@@ -762,21 +817,16 @@ def dsh_successful_edits(path, tail=None, turn=False, deadline=None):
 
 
 def dsh_edited_paths(path, tail=None):
-    edited = set()
-    for _, name, data in dsh_successful_edits(path, tail=tail)[0]:
-        value = data.get(EDIT_TOOLS[name])
-        if isinstance(value, str) and Path(value).is_absolute():
-            edited.add(Path(value).resolve())
-    return edited
+    return {Path(value).resolve() for _, tool, data in dsh_successful_edits(path, tail=tail)[0]
+            for value, _, _ in edit_paths(tool, data) if Path(value).is_absolute()}
 
 
 def dsh_transcript_evidence(path, spec_mtime, candidates):
     if Path(path).stat().st_mtime_ns <= spec_mtime:
         return False
     edits, commands, _ = dsh_calls(path)
-    for stamp, name, data in edits:
-        value = data.get(EDIT_TOOLS[name])
-        if stamp > spec_mtime and candidate_path(value, candidates) is not None:
-            return True
+    if any(candidate_path(value, candidates) is not None for stamp, tool, data in edits
+           if stamp > spec_mtime for value, _, _ in edit_paths(tool, data)):
+        return True
     return any(command_evidence(command, start, end, candidates)
                for start, end, command in commands)

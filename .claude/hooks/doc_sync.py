@@ -14,7 +14,7 @@ from urllib.parse import unquote
 sys.dont_write_bytecode = True
 
 from judgment_twins import code_file
-from judgments import (checked_commit, inspect_project_file, parse_section_fields, read_no_follow,
+from judgments import (checked_commit, inspect_project_file, missing_file, parse_section_fields, read_no_follow,
                        resolve_project_path, resolve_root, table_issues)
 from session_start import CORE_TABLE, archived_tasks, core_judgment_entries, markdown_fences
 from stop_evidence import git, git_root, shown
@@ -362,14 +362,6 @@ def document_files(root, deadline):
         check_time(deadline)
         dirs.sort()
         yield from ((Path(folder) / n).relative_to(root).as_posix() for n in sorted(files) if n.endswith(".md"))
-
-
-def missing_file(root, path):
-    _, resolved = resolve_project_path(root, root / path)
-    try:
-        return resolved is None or not resolved.is_file()
-    except OSError:
-        return True
 
 
 def tree_files(root, deadline, commit):

@@ -286,6 +286,23 @@ class JudgmentsStopTest(HookCase):
         self.assertNotIn("旧长节", text)
         self.assertEqual(len(text.splitlines()), 1)
 
+    def test_invalid_scope_in_linked_worktree_does_not_hide_table_reminder(self):
+        session = "cb260c48-3465-481c-9e57-cea155732e77"
+        self.write(".scratch/active/spec.md", f"Status: in-progress\nScope: src/\n会话: {session}\n\n"
+                   "## 验收\n- [ ] [我] test\n\n## 进展\n"
+                   "- 10-22 09:00 done: x | next: 你: approve\n")
+        (self.root / "src").mkdir()
+        linked = self.root.parent / "linked"
+        self.git("worktree", "add", "-q", "--detach", str(linked))
+        (linked / ".scratch").mkdir()
+        (linked / "src").symlink_to("docs", target_is_directory=True)
+        table = linked / TABLE
+        table.write_text(valid_section("坏节", defn="改" * 150) + "\n", encoding="utf-8")
+        rows = self.claude_call("Edit", {"file_path": str(table)}, BASE + 200, BASE + 300)
+        result = self.stop_text(*rows, cwd=str(linked), session_id=session)
+        self.assertIn("坏节", result)
+        self.assertNotIn("本轮有代码改动但进展未更新", result)
+
     def test_unmodified_table_failed_edit_and_previous_turn_stay_silent(self):
         bad_normal = valid_section("正常节", defn="改" * 150, todo="出处:11-15")
         self.write(TABLE, f"# 核心判断\n\n{self.old_long}\n\n{bad_normal}\n")

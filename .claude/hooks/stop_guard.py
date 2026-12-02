@@ -187,7 +187,7 @@ def session_edits(payload):
 
 
 def legacy_reminder(payload, root, cwd, tasks, foreign=()):
-    """Keep the existing code-change evidence and Scope selection behavior."""
+    """Find code-change evidence since the selected Task last recorded progress."""
     from stop_evidence import (dsh_host, dsh_transcript_evidence, evidence_sources,
                                excluded_dir, transcript_evidence)
 
@@ -218,26 +218,31 @@ def legacy_reminder(payload, root, cwd, tasks, foreign=()):
     ):
         return
     candidates = {}
+    scope_dirs = set()
+    dsh = dsh_host()
     count = 0
     for directory, dirs, files in os.walk(
         root if scope is None else scope, onerror=walk_error, followlinks=False
     ):
+        directory = Path(directory)
+        if not dsh and directory.stat().st_mtime_ns > spec_mtime:
+            scope_dirs.add(directory)
         dirs[:] = [
             entry
             for entry in dirs
-            if not excluded_dir(entry) and not (Path(directory) / entry).is_symlink()
+            if not excluded_dir(entry) and not (directory / entry).is_symlink()
         ]
         for filename in files:
             count += 1
             if count > 20000:
                 return
-            path = Path(directory) / filename
+            path = directory / filename
             if path.is_symlink():
                 continue
             mtime = path.stat().st_mtime_ns
             if mtime > spec_mtime:
                 candidates[path.resolve()] = mtime
-    if not candidates:
+    if not candidates and not scope_dirs:
         return
     try:
         sources = evidence_sources(payload)
@@ -247,8 +252,8 @@ def legacy_reminder(payload, root, cwd, tasks, foreign=()):
         return
     for source in sources:
         try:
-            evidenced = (dsh_transcript_evidence(source, spec_mtime, candidates) if dsh_host()
-                         else transcript_evidence(source, spec_mtime, candidates))
+            evidenced = (dsh_transcript_evidence(source, spec_mtime, candidates) if dsh
+                         else transcript_evidence(source, spec_mtime, candidates, scope_dirs))
         except Exception:
             continue
         if not evidenced:
@@ -344,11 +349,10 @@ def task_reminder(payload, cwd, scan_root, task_root):
     if scan_root is not None and not (scan_root / ".scratch").is_symlink():
         for task in selected:
             scope_value = task["scope_value"]
-            scope = (
-                task_scope(scan_root, scope_value)[1]
-                if scope_value is not None
-                else None
-            )
+            try:
+                scope = task_scope(scan_root, scope_value)[1] if scope_value is not None else None
+            except (OSError, ValueError):
+                continue
             fallback.append((task["spec"], scope))
     return legacy_reminder(payload, scan_root, cwd, fallback, foreign)
 
