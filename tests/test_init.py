@@ -40,7 +40,7 @@ class InitProjectTest(unittest.TestCase):
                 self.assertEqual((t / ".codex" / "hooks" / name).read_bytes(),
                                  (ROOT / ".claude" / "hooks" / name).read_bytes())
             sources = [path for path in (ROOT / "vendor/matt").iterdir() if path.is_dir()]
-            self.assertEqual(len(sources), 6)
+            self.assertEqual(len(sources), 8)
             agents = t / ".agents/skills"
             self.assertEqual({p.name for p in agents.iterdir()}, {p.name for p in sources})
             for source in sources:

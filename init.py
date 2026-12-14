@@ -10,7 +10,7 @@
   .claude/settings.json 与 .codex/hooks.json 追加 SessionStart / Stop 两条 hook,
   Claude 用 "$CLAUDE_PROJECT_DIR"/.claude/hooks/…,Codex 用 .codex/hooks/…(从项目根启动);已有配置只追加不改其他键
   .gitignore 追加 .scratch/.session
-  vendor/matt/ 下的六个 skill 原样复制到 .agents/skills/,.claude/skills/ 做符号链接;--no-skill 跳过
+  vendor/matt/ 下的八个 skill 原样复制到 .agents/skills/,.claude/skills/ 做符号链接;--no-skill 跳过
 冲突的定义:同名文件已存在且内容不同,或该位置类型不对(该是链接的不是链接、链接指错)。处理冲突要人看 diff 后自己删,init 不覆盖。
 Codex 的 hook 要先被信任:init 会按 Codex 的算法算出两条信任条目并打印,追加到 ~/.codex/config.toml 即可;
 或者在目标目录进 codex 交互界面跑一次 /hooks。
@@ -41,7 +41,7 @@ ROUTING_TABLE_TITLE = "路由表"
 MATT_UPSTREAM = "https://github.com/mattpocock/skills"
 MATT_VENDOR = Path("vendor/matt")
 MATT_SKILLS = ("grill-with-docs", "grilling", "domain-modeling", "to-spec", "to-tickets",
-               "setup-matt-pocock-skills")
+               "setup-matt-pocock-skills", "improve-codebase-architecture", "codebase-design")
 MATT_SETUP = "在项目里手敲 /setup-matt-pocock-skills,issue tracker 选本地 markdown"
 GITIGNORE_LINE = ".scratch/.session"
 CORE_JUDGMENTS = "docs/rules/core-judgments.md"
