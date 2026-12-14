@@ -1,0 +1,4 @@
+# ast-grep configuration (https://ast-grep.github.io)
+# Add language-aware structural rules under rules/ so AI agents get exact fix guidance.
+ruleDirs:
+  - rules

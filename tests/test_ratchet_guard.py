@@ -183,6 +183,93 @@ class RatchetGuardTest(unittest.TestCase):
             self.assertEqual(deleted.returncode, 1)
             self.assertIn("被私自删除", deleted.stderr)
 
+    def test_invariants_and_external_baseline_anti_tamper_vs_base_ref(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            (t / "tests" / "invariants").mkdir(parents=True)
+            inv = t / "tests" / "invariants" / "test_arch.py"
+            inv.write_text("def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n", encoding="utf-8")
+            dep_base = t / "dependency-cruiser-baseline.json"
+            dep_base.write_text(
+                json.dumps([{"from": "lib/a.ts", "to": "app/b.tsx", "rule": {"name": "no-lib-to-app"}}]),
+                encoding="utf-8",
+            )
+            git_init_commit(t)
+
+            # --allow-missing-config still passes when nothing was weakened.
+            ok = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "HEAD")
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+            # Weakening assertion count in tests/invariants/ is blocked.
+            inv.write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+            weak = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "HEAD")
+            self.assertEqual(weak.returncode, 1)
+            self.assertIn("断言数被削减", weak.stderr)
+
+            # Adding pytest.mark.skip inside tests/invariants/ is blocked.
+            inv.write_text(
+                "import pytest\n@pytest.mark.skip(reason='later')\n"
+                "def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n",
+                encoding="utf-8",
+            )
+            skipped = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "HEAD")
+            self.assertEqual(skipped.returncode, 1)
+            self.assertIn("禁止新增跳过标记", skipped.stderr)
+
+            # Deleting an invariant file is blocked.
+            inv.unlink()
+            removed = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "HEAD")
+            self.assertEqual(removed.returncode, 1)
+            self.assertIn("禁止私自删除受保护文件", removed.stderr)
+
+            # Restore inv and test external *baseline*.json monotonic protection.
+            inv.write_text("def test_ok():\n    assert 1 == 1\n    assert 2 == 2\n", encoding="utf-8")
+            dep_base.write_text(
+                json.dumps([
+                    {"from": "lib/a.ts", "to": "app/b.tsx", "rule": {"name": "no-lib-to-app"}},
+                    {"from": "lib/c.ts", "to": "app/d.tsx", "rule": {"name": "no-lib-to-app"}},
+                ]),
+                encoding="utf-8",
+            )
+            expanded = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "HEAD")
+            self.assertEqual(expanded.returncode, 1)
+            self.assertIn("基线防篡改", expanded.stderr)
+
+            # Shrinking the external baseline is always allowed.
+            dep_base.write_text("[]\n", encoding="utf-8")
+            shrank = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "HEAD")
+            self.assertEqual(shrank.returncode, 0, shrank.stdout + shrank.stderr)
+
+    def test_block_escape_hatches_diff_allows_strings_and_guard_allow(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            (t / "src").mkdir()
+            pyf = t / "src" / "app.py"
+            tsf = t / "src" / "view.ts"
+            pyf.write_text("x = 1\n", encoding="utf-8")
+            tsf.write_text("export const v: number = 1;\n", encoding="utf-8")
+            git_init_commit(t)
+
+            # String literal containing escape text must NOT false-positive.
+            pyf.write_text('x = 1\ndoc = "example # noqa: F401"\n', encoding="utf-8")
+            tsf.write_text('export const v = "as any";\n', encoding="utf-8")
+            ok_str = run_ratchet("check", "--root", d, "--allow-missing-config", "--block-escape-hatches", "--base", "HEAD")
+            self.assertEqual(ok_str.returncode, 0, ok_str.stdout + ok_str.stderr)
+
+            # Real Python comment escape hatch and TS `as any` are blocked.
+            pyf.write_text("x = 1\ny = 2  # noqa: F401\n", encoding="utf-8")
+            tsf.write_text("export const v = (1 as any);\n", encoding="utf-8")
+            blocked = run_ratchet("check", "--root", d, "--allow-missing-config", "--block-escape-hatches", "--base", "HEAD")
+            self.assertEqual(blocked.returncode, 1)
+            self.assertIn("src/app.py", blocked.stderr)
+            self.assertIn("src/view.ts", blocked.stderr)
+
+            # Explicit guard-allow justification is permitted.
+            pyf.write_text("x = 1\ny = 2  # noqa: F401 guard-allow: third-party stub\n", encoding="utf-8")
+            tsf.write_text("export const v = (1 as any); // guard-allow: legacy interop\n", encoding="utf-8")
+            justified = run_ratchet("check", "--root", d, "--allow-missing-config", "--block-escape-hatches", "--base", "HEAD")
+            self.assertEqual(justified.returncode, 0, justified.stdout + justified.stderr)
+
     def test_stop_reminder_silent_without_config_and_reports_violation_when_present(self):
         sys.path.insert(0, str(ROOT / ".claude" / "hooks"))
         try:

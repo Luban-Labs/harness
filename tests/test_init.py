@@ -75,13 +75,43 @@ class InitProjectTest(unittest.TestCase):
             t = Path(d)
             cfg = t / ".guard" / "ratchet.json"
             readme = t / "tests" / "invariants" / "README.md"
+            workflow = t / ".github" / "workflows" / "guardrails.yml"
             self.assertTrue(cfg.is_file())
             self.assertTrue(readme.is_file())
+            self.assertTrue(workflow.is_file())
             self.assertEqual(json.loads(cfg.read_text(encoding="utf-8")), {"version": 1, "rules": []})
             cfg.write_text('{"version": 1, "rules": [{"id": "custom"}]}\n', encoding="utf-8")
+            workflow.write_text("name: Custom\n", encoding="utf-8")
             again = run(d, "--no-skill", "--with-ratchet")
             self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
             self.assertIn("custom", cfg.read_text(encoding="utf-8"))
+            self.assertEqual(workflow.read_text(encoding="utf-8"), "name: Custom\n")
+
+    def test_with_ci_and_optional_stack_templates_scaffold_idempotently(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = run(d, "--no-skill", "--with-ci", "--with-ast-grep", "--with-tach", "--with-depcruise")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            t = Path(d)
+            for rel in (
+                ".github/workflows/guardrails.yml",
+                "sgconfig.yml",
+                "rules/no-bare-except.yml",
+                "tach.toml",
+                ".dependency-cruiser.cjs",
+            ):
+                self.assertTrue((t / rel).is_file(), f"missing {rel}")
+            self.assertFalse((t / ".guard" / "ratchet.json").exists())
+            (t / "tach.toml").write_text("# customized\n", encoding="utf-8")
+            again = run(d, "--no-skill", "--with-tach")
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertEqual((t / "tach.toml").read_text(encoding="utf-8"), "# customized\n")
+
+    def test_unknown_flag_fails_without_writing_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = run(d, "--no-skill", "--with-typo")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("未知选项", result.stderr)
+            self.assertFalse((Path(d) / "AGENTS.md").exists())
 
     def test_rerun_is_idempotent_and_keeps_edited_agents_md(self):
         with tempfile.TemporaryDirectory() as d:

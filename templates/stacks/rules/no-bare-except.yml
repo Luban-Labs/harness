@@ -1,0 +1,8 @@
+id: no-bare-except-pass
+language: python
+severity: error
+message: "禁止静默吞异常（except: pass）；请捕获具体异常类型并记录或向上抛错。"
+rule:
+  pattern: |
+    except:
+        pass

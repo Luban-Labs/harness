@@ -1,0 +1,80 @@
+name: Guardrails
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Determine base commit
+        id: base
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "ref=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${{ github.event.before }}^{commit}" 2>/dev/null; then
+            echo "ref=${{ github.event.before }}" >> "$GITHUB_OUTPUT"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            echo "ref=HEAD~1" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=HEAD" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check core judgments table
+        if: hashFiles('docs/rules/core-judgments.md') != ''
+        run: python3 .claude/hooks/judgments.py check
+
+      - name: Check monotonic ratchet and invariant anti-tamper
+        run: python3 .claude/hooks/ratchet_guard.py check --allow-missing-config --base "${{ steps.base.outputs.ref }}"
+
+      - name: Run ast-grep rules (if configured)
+        if: hashFiles('sgconfig.yml', 'sgconfig.yaml') != ''
+        run: npx --yes @ast-grep/cli scan --error
+
+      - name: Run tach Python boundary check (if configured)
+        if: hashFiles('tach.toml') != ''
+        run: |
+          python3 -m pip install --quiet tach
+          tach check
+
+      - name: Run dependency-cruiser JS/TS boundary check (if configured)
+        if: hashFiles('.dependency-cruiser.cjs', 'frontend/.dependency-cruiser.cjs') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "frontend/.dependency-cruiser.cjs" ]; then
+            cd frontend
+          fi
+          if [ -f "package-lock.json" ]; then
+            npm ci
+          elif [ -f "package.json" ]; then
+            npm install
+          fi
+          if node -e 'const fs=require("fs"); const p=JSON.parse(fs.readFileSync("./package.json","utf8")); process.exit(p.scripts && p.scripts["check:deps"] ? 0 : 1)' 2>/dev/null; then
+            npm run check:deps
+          else
+            TARGETS=""
+            for d in src app lib; do
+              [ -d "$d" ] && TARGETS="$TARGETS $d"
+            done
+            if [ -n "$TARGETS" ]; then
+              EXTRA=""
+              [ -f "dependency-cruiser-baseline.json" ] && EXTRA="--ignore-known dependency-cruiser-baseline.json"
+              npx --yes dependency-cruiser --config .dependency-cruiser.cjs $EXTRA $TARGETS
+            fi
+          fi

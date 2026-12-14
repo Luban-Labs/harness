@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""给一个项目装 harness。用法:python3 init.py <目标目录> [--no-skill] [--with-ratchet]
+"""给一个项目装 harness。用法:python3 init.py <目标目录> [--no-skill] [--with-ratchet] [--with-ci] [--with-ast-grep] [--with-tach] [--with-depcruise]
 更新 vendored matt 原件:python3 init.py --update-matt
 
 先全量预检,任何冲突就一个字节都不写、退出 1;重复跑是安全的(已装好的部分原样保留)。
 装的东西:
   AGENTS.md(来自 templates/AGENTS.md;已有就保留,提示手动加路由行)+ CLAUDE.md 符号链接
   docs/rules/harness.md(复制)、docs/rules/core-judgments.md(空的核心判断表;已有就保留)、docs/rules/architecture.md(空总图;已有就保留)、.scratch/.gitkeep
-  六个 hook 脚本(session_start.py、stop_guard.py、stop_evidence.py、judgment_twins.py、doc_sync.py、judgments.py)复制到 .claude/hooks/,.codex/hooks 做符号链接指过去
+  七个 hook 脚本(session_start.py、stop_guard.py、stop_evidence.py、judgment_twins.py、doc_sync.py、judgments.py、ratchet_guard.py)复制到 .claude/hooks/,.codex/hooks 做符号链接指过去
   .claude/settings.json 与 .codex/hooks.json 追加 SessionStart / Stop 两条 hook,
   Claude 用 "$CLAUDE_PROJECT_DIR"/.claude/hooks/…,Codex 用 .codex/hooks/…(从项目根启动);已有配置只追加不改其他键
   .gitignore 追加 .scratch/.session
   vendor/matt/ 下的八个 skill 原样复制到 .agents/skills/,.claude/skills/ 做符号链接;--no-skill 跳过
+  可选门禁脚手架(均为已有即保留):
+    --with-ratchet    安装 .guard/ratchet.json、tests/invariants/README.md 与 .github/workflows/guardrails.yml
+    --with-ci         安装 .github/workflows/guardrails.yml
+    --with-ast-grep   安装 sgconfig.yml、rules/no-bare-except.yml 与 CI workflow
+    --with-tach       安装 tach.toml 与 CI workflow
+    --with-depcruise  安装 .dependency-cruiser.cjs 与 CI workflow
 冲突的定义:同名文件已存在且内容不同,或该位置类型不对(该是链接的不是链接、链接指错)。处理冲突要人看 diff 后自己删,init 不覆盖。
 Codex 的 hook 要先被信任:init 会按 Codex 的算法算出两条信任条目并打印,追加到 ~/.codex/config.toml 即可;
 或者在目标目录进 codex 交互界面跑一次 /hooks。
@@ -48,6 +54,14 @@ CORE_JUDGMENTS = "docs/rules/core-judgments.md"
 CORE_MARKER = "<!-- 以上是空表"
 ARCHITECTURE = "docs/rules/architecture.md"
 ARCHITECTURE_MARKER = "<!-- 空总图到此为止 -->"
+KNOWN_FLAGS = frozenset({
+    "--no-skill",
+    "--with-ratchet",
+    "--with-ci",
+    "--with-ast-grep",
+    "--with-tach",
+    "--with-depcruise",
+})
 
 
 def routing_heading(lines):
@@ -282,7 +296,16 @@ class Plan:
             self.actions.append((rel, lambda: merge_hooks(dst, prefix)))
 
 
-def build_plan(target, with_skill, with_ratchet=False):
+def build_plan(
+    target,
+    with_skill,
+    with_ratchet=False,
+    *,
+    with_ci=False,
+    with_ast_grep=False,
+    with_tach=False,
+    with_depcruise=False,
+):
     p = Plan(target)
     agents = target / "AGENTS.md"
     if agents.is_symlink() or (agents.exists() and not agents.is_file()):
@@ -320,6 +343,15 @@ def build_plan(target, with_skill, with_ratchet=False):
     if with_ratchet:
         p.write_if_missing(".guard/ratchet.json", (HARNESS / "templates" / "ratchet.json").read_text(encoding="utf-8"))
         p.write_if_missing("tests/invariants/README.md", (HARNESS / "templates" / "invariants-README.md").read_text(encoding="utf-8"))
+    if with_ast_grep:
+        p.write_if_missing("sgconfig.yml", (HARNESS / "templates" / "stacks" / "sgconfig.yml").read_text(encoding="utf-8"))
+        p.write_if_missing("rules/no-bare-except.yml", (HARNESS / "templates" / "stacks" / "rules" / "no-bare-except.yml").read_text(encoding="utf-8"))
+    if with_tach:
+        p.write_if_missing("tach.toml", (HARNESS / "templates" / "stacks" / "tach.toml").read_text(encoding="utf-8"))
+    if with_depcruise:
+        p.write_if_missing(".dependency-cruiser.cjs", (HARNESS / "templates" / "stacks" / "dependency-cruiser.cjs").read_text(encoding="utf-8"))
+    if with_ci or with_ratchet or with_ast_grep or with_tach or with_depcruise:
+        p.write_if_missing(".github/workflows/guardrails.yml", (HARNESS / "templates" / "guardrails-ci.yml").read_text(encoding="utf-8"))
     if with_skill:
         for source, agent, claude, target_link in matt_skill_paths():
             p.copytree(source, agent)
@@ -338,14 +370,25 @@ def main(argv):
         return 0
     args = [a for a in argv if not a.startswith("-")]
     flags = {a for a in argv if a.startswith("-")}
-    if len(args) != 1 or flags & {"--help", "-h", "--update-matt"}:
+    unknown_flags = flags - KNOWN_FLAGS - {"--help", "-h", "--update-matt"}
+    if len(args) != 1 or flags & {"--help", "-h", "--update-matt"} or unknown_flags:
+        if unknown_flags:
+            print(f"未知选项: {' '.join(sorted(unknown_flags))}", file=sys.stderr)
         print(__doc__)
-        return 0 if flags & {"--help", "-h"} else 1
+        return 0 if flags & {"--help", "-h"} and not unknown_flags else 1
     target = Path(args[0]).resolve()
     if not target.is_dir():
         print(f"目标目录不存在:{target}")
         return 1
-    plan = build_plan(target, "--no-skill" not in flags, "--with-ratchet" in flags)
+    plan = build_plan(
+        target,
+        "--no-skill" not in flags,
+        with_ratchet="--with-ratchet" in flags,
+        with_ci="--with-ci" in flags,
+        with_ast_grep="--with-ast-grep" in flags,
+        with_tach="--with-tach" in flags,
+        with_depcruise="--with-depcruise" in flags,
+    )
     if plan.conflicts:
         print(f"拒绝,未写入任何文件。{target} 里有 {len(plan.conflicts)} 处冲突:")
         for c in plan.conflicts:

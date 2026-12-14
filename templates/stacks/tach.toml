@@ -1,0 +1,14 @@
+# tach Python module boundary config (https://docs.gauge.sh)
+# Run `tach mod` to auto-discover modules and `tach sync` to freeze current boundaries.
+source_roots = ["src"]
+exact = true
+forbid_circular_dependencies = true
+
+# Example:
+# [[modules]]
+# path = "app.shared"
+# depends_on = []
+#
+# [[modules]]
+# path = "app.domain"
+# depends_on = ["app.shared"]
