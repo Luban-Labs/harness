@@ -34,7 +34,7 @@ class InitProjectTest(unittest.TestCase):
             self.assertTrue((t / ".codex" / "hooks").is_symlink())
             self.assertTrue((t / ".codex" / "hooks" / "session_start.py").is_file())
             for name in ("session_start.py", "stop_guard.py", "stop_evidence.py",
-                         "judgment_twins.py", "doc_sync.py", "judgments.py"):
+                         "judgment_twins.py", "doc_sync.py", "judgments.py", "ratchet_guard.py"):
                 self.assertEqual((t / ".claude" / "hooks" / name).read_bytes(),
                                  (ROOT / ".claude" / "hooks" / name).read_bytes())
                 self.assertEqual((t / ".codex" / "hooks" / name).read_bytes(),
@@ -67,6 +67,21 @@ class InitProjectTest(unittest.TestCase):
             self.assertFalse((Path(d) / ".agents/skills").exists())
             self.assertFalse((Path(d) / ".claude/skills").exists())
             self.assertNotIn("/setup-matt-pocock-skills", result.stdout)
+
+    def test_with_ratchet_scaffolds_guard_and_invariants_idempotently(self):
+        with tempfile.TemporaryDirectory() as d:
+            result = run(d, "--no-skill", "--with-ratchet")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            t = Path(d)
+            cfg = t / ".guard" / "ratchet.json"
+            readme = t / "tests" / "invariants" / "README.md"
+            self.assertTrue(cfg.is_file())
+            self.assertTrue(readme.is_file())
+            self.assertEqual(json.loads(cfg.read_text(encoding="utf-8")), {"version": 1, "rules": []})
+            cfg.write_text('{"version": 1, "rules": [{"id": "custom"}]}\n', encoding="utf-8")
+            again = run(d, "--no-skill", "--with-ratchet")
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertIn("custom", cfg.read_text(encoding="utf-8"))
 
     def test_rerun_is_idempotent_and_keeps_edited_agents_md(self):
         with tempfile.TemporaryDirectory() as d:

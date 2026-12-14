@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""给一个项目装 harness。用法:python3 init.py <目标目录> [--no-skill]
+"""给一个项目装 harness。用法:python3 init.py <目标目录> [--no-skill] [--with-ratchet]
 更新 vendored matt 原件:python3 init.py --update-matt
 
 先全量预检,任何冲突就一个字节都不写、退出 1;重复跑是安全的(已装好的部分原样保留)。
@@ -30,7 +30,7 @@ from pathlib import Path
 from dsh.cc_hooks import trusted_project
 
 HARNESS = Path(__file__).resolve().parent
-HOOKS = ("session_start.py", "stop_guard.py", "stop_evidence.py", "judgment_twins.py", "doc_sync.py", "judgments.py")
+HOOKS = ("session_start.py", "stop_guard.py", "stop_evidence.py", "judgment_twins.py", "doc_sync.py", "judgments.py", "ratchet_guard.py")
 CODEX_HOOK_DIR = ".codex/hooks"
 CODEX_HOOK_CONFIG = CODEX_HOOK_DIR + ".json"
 HOOK_CONFIGS = (
@@ -282,7 +282,7 @@ class Plan:
             self.actions.append((rel, lambda: merge_hooks(dst, prefix)))
 
 
-def build_plan(target, with_skill):
+def build_plan(target, with_skill, with_ratchet=False):
     p = Plan(target)
     agents = target / "AGENTS.md"
     if agents.is_symlink() or (agents.exists() and not agents.is_file()):
@@ -317,6 +317,9 @@ def build_plan(target, with_skill):
         p.actions.append((f".gitignore(+{GITIGNORE_LINE})", append))
     else:
         p.kept.append(".gitignore")
+    if with_ratchet:
+        p.write_if_missing(".guard/ratchet.json", (HARNESS / "templates" / "ratchet.json").read_text(encoding="utf-8"))
+        p.write_if_missing("tests/invariants/README.md", (HARNESS / "templates" / "invariants-README.md").read_text(encoding="utf-8"))
     if with_skill:
         for source, agent, claude, target_link in matt_skill_paths():
             p.copytree(source, agent)
@@ -342,7 +345,7 @@ def main(argv):
     if not target.is_dir():
         print(f"目标目录不存在:{target}")
         return 1
-    plan = build_plan(target, "--no-skill" not in flags)
+    plan = build_plan(target, "--no-skill" not in flags, "--with-ratchet" in flags)
     if plan.conflicts:
         print(f"拒绝,未写入任何文件。{target} 里有 {len(plan.conflicts)} 处冲突:")
         for c in plan.conflicts:

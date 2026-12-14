@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Project-level monotonic ratchet guard (zero third-party dependencies, Python 3.9+).
+
+Commands:
+  python3 .claude/hooks/ratchet_guard.py init [dir]
+  python3 .claude/hooks/ratchet_guard.py check [--config .guard/ratchet.json] [--base <git-ref>]
+  python3 .claude/hooks/ratchet_guard.py shrink [--config .guard/ratchet.json] [--write]
+
+Also exposes `reminder(cwd, root)` for fail-open Stop hook integration in stop_guard.py.
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tokenize
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+DEFAULT_CONFIG_REL = ".guard/ratchet.json"
+DEFAULT_SKIP_DIRS = frozenset({
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    ".next",
+    ".scratch",
+})
+MAX_FILES_PER_SCAN = 20000
+MAX_FILE_BYTES = 2 * 1024 * 1024
+
+STARTER_CONFIG = {
+    "version": 1,
+    "rules": [],
+}
+
+INVARIANTS_README = """# Protected Invariant Tests (`tests/invariants/`)
+
+Place architecture, migration-ratchet, and single-source-of-truth guard tests here.
+
+Rules:
+- Never weaken assertions, skip tests, or expand `baseline` allowlists just to turn CI green.
+- Fix the offending production code instead; if a real business contract changed, get explicit owner or independent reviewer sign-off first.
+- Run `python3 .claude/hooks/ratchet_guard.py shrink --write` whenever legacy debt is removed so baselines only move downward.
+"""
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Convert a POSIX glob with `**` support into a compiled fullmatch regex."""
+    pat = pattern.replace("\\", "/").lstrip("./")
+    i = 0
+    n = len(pat)
+    out = ["^"]
+    while i < n:
+        c = pat[i]
+        if c == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                if i + 2 < n and pat[i + 2] == "/":
+                    out.append("(?:.+/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = i + 1
+            if j < n and pat[j] in ("!", "^"):
+                j += 1
+            if j < n and pat[j] == "]":
+                j += 1
+            while j < n and pat[j] != "]":
+                j += 1
+            if j >= n:
+                out.append(re.escape(c))
+                i += 1
+            else:
+                stuff = pat[i + 1 : j].replace("\\", "\\\\")
+                if stuff.startswith("!"):
+                    stuff = "^" + stuff[1:]
+                out.append(f"[{stuff}]")
+                i = j + 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _matches_any(rel_posix: str, patterns: list[re.Pattern[str]]) -> bool:
+    return any(p.match(rel_posix) for p in patterns)
+
+
+def _strip_python_comments(text: str) -> list[str]:
+    """Return lines with Python comment text blanked out while preserving line numbers."""
+    lines = text.splitlines()
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (tokenize.TokenError, IndentationError):
+        return [line.split("#", 1)[0] if line.lstrip().startswith("#") else line for line in lines]
+    mutable = [list(line) for line in lines]
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:
+            row, start_col = tok.start
+            _, end_col = tok.end
+            idx = row - 1
+            if 0 <= idx < len(mutable):
+                for col in range(start_col, min(end_col, len(mutable[idx]))):
+                    mutable[idx][col] = " "
+    return ["".join(chars) for chars in mutable]
+
+
+def _scan_lines(path: Path, text: str, ignore_comments: bool) -> list[str]:
+    if not ignore_comments:
+        return text.splitlines()
+    ext = path.suffix.lower()
+    if ext == ".py":
+        return _strip_python_comments(text)
+    lines = text.splitlines()
+    if ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".c", ".cpp", ".h"}:
+        return ["" if line.lstrip().startswith("//") else line for line in lines]
+    if ext in {".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml"}:
+        return ["" if line.lstrip().startswith("#") else line for line in lines]
+    return lines
+
+
+def _iter_repo_files(root: Path) -> list[tuple[str, Path]]:
+    results: list[tuple[str, Path]] = []
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dp = Path(dirpath)
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in DEFAULT_SKIP_DIRS and not (dp / d).is_symlink()
+        )
+        for fname in sorted(filenames):
+            count += 1
+            if count > MAX_FILES_PER_SCAN:
+                return results
+            fp = dp / fname
+            if fp.is_symlink():
+                continue
+            rel = fp.relative_to(root).as_posix()
+            results.append((rel, fp))
+    return results
+
+
+def _evaluate_rule(
+    root: Path,
+    files: list[tuple[str, Path]],
+    rule: dict[str, Any],
+) -> tuple[dict[str, list[int]], list[str]]:
+    rule_id = str(rule.get("id") or "<unnamed>")
+    raw_pattern = rule.get("pattern")
+    if not isinstance(raw_pattern, str) or not raw_pattern:
+        return {}, [f"[{rule_id}] 缺少合法的 pattern"]
+    flags = 0 if rule.get("case_sensitive", True) else re.IGNORECASE
+    try:
+        regex = re.compile(raw_pattern, flags)
+    except re.error as exc:
+        return {}, [f"[{rule_id}] 正则无效: {exc}"]
+
+    includes = [_glob_to_regex(p) for p in (rule.get("include") or ["**/*"]) if isinstance(p, str)]
+    excludes = [_glob_to_regex(p) for p in (rule.get("exclude") or []) if isinstance(p, str)]
+    ignore_comments = bool(rule.get("ignore_comments", True))
+
+    hits: dict[str, list[int]] = {}
+    for rel, fp in files:
+        if includes and not _matches_any(rel, includes):
+            continue
+        if excludes and _matches_any(rel, excludes):
+            continue
+        try:
+            if fp.stat().st_size > MAX_FILE_BYTES:
+                continue
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = _scan_lines(fp, text, ignore_comments)
+        matched_lines: list[int] = []
+        for lineno, line in enumerate(lines, start=1):
+            for _ in regex.finditer(line):
+                matched_lines.append(lineno)
+        if matched_lines:
+            hits[rel] = matched_lines
+    return hits, []
+
+
+def check_baseline_tamper(
+    old_config: dict[str, Any],
+    new_config: dict[str, Any],
+) -> list[str]:
+    """Return violations if any rule was deleted or any file baseline increased."""
+    violations: list[str] = []
+    old_rules = {
+        str(r.get("id")): r
+        for r in (old_config.get("rules") or [])
+        if isinstance(r, dict) and r.get("id")
+    }
+    new_rules = {
+        str(r.get("id")): r
+        for r in (new_config.get("rules") or [])
+        if isinstance(r, dict) and r.get("id")
+    }
+    for rule_id, old_rule in sorted(old_rules.items()):
+        if rule_id not in new_rules:
+            violations.append(f"基线防篡改：规则 `{rule_id}` 被私自删除")
+            continue
+        new_rule = new_rules[rule_id]
+        old_base = old_rule.get("baseline") if isinstance(old_rule.get("baseline"), dict) else {}
+        new_base = new_rule.get("baseline") if isinstance(new_rule.get("baseline"), dict) else {}
+        for rel, raw_new in sorted(new_base.items()):
+            if not isinstance(raw_new, int) or isinstance(raw_new, bool):
+                continue
+            raw_old = old_base.get(rel, 0)
+            old_val = raw_old if isinstance(raw_old, int) and not isinstance(raw_old, bool) else 0
+            if raw_new > old_val:
+                violations.append(
+                    f"基线防篡改：规则 `{rule_id}` 文件 `{rel}` 允许上限被扩大 ({old_val} -> {raw_new})"
+                )
+    return violations
+
+
+def _git_show_json(root: Path, ref: str, config_rel: str) -> dict[str, Any] | None:
+    try:
+        proc = subprocess.run(
+            ["git", "--no-pager", "show", f"{ref}:{config_rel}"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def evaluate_config(
+    root: Path,
+    config_path: Path,
+    *,
+    base_ref: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Return (violations, shrinkable_tips) for the given ratchet config."""
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [f"无法读取棘轮配置 {config_path}: {exc}"], []
+    if not isinstance(config, dict) or not isinstance(config.get("rules"), list):
+        return [f"棘轮配置格式错误（需要顶层 rules 数组）: {config_path}"], []
+
+    violations: list[str] = []
+    tips: list[str] = []
+
+    if os.environ.get("ALLOW_GUARD_CHANGE") != "1":
+        ref = base_ref or "HEAD"
+        try:
+            config_rel = config_path.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            config_rel = None
+        if config_rel:
+            old_cfg = _git_show_json(root, ref, config_rel)
+            if old_cfg is not None:
+                violations.extend(check_baseline_tamper(old_cfg, config))
+
+    rules = config.get("rules") or []
+    if not rules:
+        return violations, tips
+
+    files = _iter_repo_files(root)
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        rule_id = str(rule.get("id") or "<unnamed>")
+        hits, rule_errors = _evaluate_rule(root, files, rule)
+        violations.extend(rule_errors)
+        if rule_errors:
+            continue
+        baseline_raw = rule.get("baseline")
+        baseline: dict[str, int] = {}
+        if isinstance(baseline_raw, dict):
+            for k, v in baseline_raw.items():
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    baseline[str(k).replace("\\", "/")] = v
+
+        all_paths = sorted(set(hits.keys()) | set(baseline.keys()))
+        for rel in all_paths:
+            lines = hits.get(rel, [])
+            cur = len(lines)
+            allowed = baseline.get(rel, 0)
+            if cur > allowed:
+                sample = ",".join(str(x) for x in lines[:5])
+                more = f" 等 {len(lines)} 处" if len(lines) > 5 else ""
+                violations.append(
+                    f"[{rule_id}] {rel}: 当前 {cur} 处 > 基线 {allowed} 处（行号: {sample}{more}）"
+                )
+            elif cur < allowed:
+                tips.append(f"[{rule_id}] {rel}: {allowed} -> {cur}")
+
+    return violations, tips
+
+
+def shrink_config(root: Path, config_path: Path, *, write: bool = False) -> tuple[list[str], dict[str, Any]]:
+    """Compute a strictly non-increasing baseline tightening; never raises counts."""
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or not isinstance(config.get("rules"), list):
+        raise ValueError(f"棘轮配置格式错误: {config_path}")
+
+    files = _iter_repo_files(root)
+    changes: list[str] = []
+    updated = json.loads(json.dumps(config))
+
+    for rule in updated["rules"]:
+        if not isinstance(rule, dict):
+            continue
+        rule_id = str(rule.get("id") or "<unnamed>")
+        hits, rule_errors = _evaluate_rule(root, files, rule)
+        if rule_errors:
+            continue
+        baseline = rule.get("baseline")
+        if not isinstance(baseline, dict):
+            continue
+        new_baseline: dict[str, int] = {}
+        for rel in sorted(baseline.keys()):
+            old_val = baseline[rel]
+            if not isinstance(old_val, int) or isinstance(old_val, bool):
+                new_baseline[rel] = old_val
+                continue
+            cur = len(hits.get(rel.replace("\\", "/"), []))
+            tightened = min(old_val, cur)
+            if tightened < old_val:
+                changes.append(f"[{rule_id}] {rel}: {old_val} -> {tightened}")
+            if tightened > 0:
+                new_baseline[rel] = tightened
+        rule["baseline"] = new_baseline
+
+    if write and changes:
+        config_path.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return changes, updated
+
+
+def init_scaffold(target: Path) -> list[str]:
+    """Create starter `.guard/ratchet.json` and `tests/invariants/README.md` if missing."""
+    created: list[str] = []
+    cfg = target / DEFAULT_CONFIG_REL
+    if not cfg.exists():
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps(STARTER_CONFIG, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        created.append(DEFAULT_CONFIG_REL)
+    inv_readme = target / "tests" / "invariants" / "README.md"
+    if not inv_readme.exists():
+        inv_readme.parent.mkdir(parents=True, exist_ok=True)
+        inv_readme.write_text(INVARIANTS_README, encoding="utf-8")
+        created.append("tests/invariants/README.md")
+    return created
+
+
+def reminder(cwd: Path, root: Path) -> str | None:
+    """Optional Stop-hook reminder for stop_guard.py; silent when `.guard/ratchet.json` is absent."""
+    try:
+        cfg = root / DEFAULT_CONFIG_REL
+        if not cfg.is_file():
+            return None
+        violations, _ = evaluate_config(root, cfg)
+        if not violations:
+            return None
+        preview = "; ".join(violations[:3])
+        extra = f" 等共 {len(violations)} 处" if len(violations) > 3 else ""
+        return (
+            f"[harness] 棘轮门禁未通过（{preview}{extra}）："
+            "请移除新增违规并保持基线只减不增；跑 `python3 .claude/hooks/ratchet_guard.py check` 查看详情。"
+        )
+    except Exception:
+        return None
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    target = Path(args.dir).resolve()
+    if not target.is_dir():
+        print(f"目标目录不存在: {target}", file=sys.stderr)
+        return 1
+    created = init_scaffold(target)
+    if created:
+        for rel in created:
+            print(f"  + {rel}")
+    else:
+        print("已存在 .guard/ratchet.json 与 tests/invariants/README.md，保持原样。")
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    cfg = Path(args.config)
+    if not cfg.is_absolute():
+        cfg = root / cfg
+    if not cfg.is_file():
+        print(f"未找到棘轮配置 {cfg}（可先运行 ratchet_guard.py init）", file=sys.stderr)
+        return 1
+    violations, tips = evaluate_config(root, cfg, base_ref=args.base)
+    if tips:
+        print("[ratchet] 以下基线可收紧（运行 ratchet_guard.py shrink --write）：")
+        for t in tips[:10]:
+            print(f"  - {t}")
+    if violations:
+        print("[ratchet] 棘轮门禁失败：", file=sys.stderr)
+        for v in violations[:20]:
+            print(f"  ! {v}", file=sys.stderr)
+        if len(violations) > 20:
+            print(f"  ... 另有 {len(violations) - 20} 处违规", file=sys.stderr)
+        return 1
+    print("ratchet_guard: OK")
+    return 0
+
+
+def _cmd_shrink(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    cfg = Path(args.config)
+    if not cfg.is_absolute():
+        cfg = root / cfg
+    if not cfg.is_file():
+        print(f"未找到棘轮配置 {cfg}", file=sys.stderr)
+        return 1
+    changes, _ = shrink_config(root, cfg, write=args.write)
+    if not changes:
+        print("基线已是当前最紧值，无需缩减。")
+        return 0
+    verb = "已收紧" if args.write else "可收紧（加 --write 落盘）"
+    print(f"[ratchet] {verb} {len(changes)} 项：")
+    for ch in changes:
+        print(f"  - {ch}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Project-level monotonic ratchet guard.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Create starter .guard/ratchet.json and tests/invariants/README.md")
+    p_init.add_argument("dir", nargs="?", default=".")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_check = sub.add_parser("check", help="Check all ratchet rules and baseline monotonicity")
+    p_check.add_argument("--root", default=".")
+    p_check.add_argument("--config", default=DEFAULT_CONFIG_REL)
+    p_check.add_argument("--base", default=None, help="Git ref for baseline anti-tamper comparison (default: HEAD)")
+    p_check.set_defaults(func=_cmd_check)
+
+    p_shrink = sub.add_parser("shrink", help="Tighten baselines downward to current counts (never increases)")
+    p_shrink.add_argument("--root", default=".")
+    p_shrink.add_argument("--config", default=DEFAULT_CONFIG_REL)
+    p_shrink.add_argument("--write", action="store_true", help="Write tightened baseline back to config file")
+    p_shrink.set_defaults(func=_cmd_shrink)
+
+    ns = parser.parse_args(argv)
+    return ns.func(ns)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

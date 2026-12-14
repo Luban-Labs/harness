@@ -295,6 +295,16 @@ def judgment_reminder(payload, cwd, root):
         return None
 
 
+def ratchet_reminder(cwd, root):
+    """Drop only the project ratchet reminder when absent or on error."""
+    try:
+        from ratchet_guard import reminder as ratchet
+
+        return ratchet(cwd, root)
+    except Exception:
+        return None
+
+
 def task_reminder(payload, cwd, scan_root, task_root):
     """Return this stop's Task reminders: claimed Tasks and written specs first, else the fallback."""
     from session_start import read_tasks, ready_to_close, session_matches, task_scope
@@ -384,7 +394,8 @@ def main():
     # Optional reminders share the existing output and fail independently.
     messages = [message for message in (task_reminder(payload, cwd, scan_root, task_root),
                                         twin_reminder(payload, cwd, task_root),
-                                        judgment_reminder(payload, cwd, scan_root or task_root)) if message]
+                                        judgment_reminder(payload, cwd, scan_root or task_root),
+                                        ratchet_reminder(cwd, scan_root or task_root)) if message]
     if messages:
         return output_message("\n".join(messages), dsh_host() or "turn_id" in payload)
 
