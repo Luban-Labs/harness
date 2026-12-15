@@ -12,6 +12,8 @@ RATCHET = ROOT / ".claude" / "hooks" / "ratchet_guard.py"
 
 def run_ratchet(*args, cwd=None, env=None):
     merged_env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    for var in ("GITHUB_HEAD_REF", "GITHUB_REF", "GITHUB_REF_NAME", "ALLOW_GUARD_CHANGE"):
+        merged_env.pop(var, None)
     if env:
         merged_env.update(env)
     return subprocess.run(
@@ -302,6 +304,297 @@ class RatchetGuardTest(unittest.TestCase):
                 self.assertIn("a.py", msg)
         finally:
             sys.path.remove(str(ROOT / ".claude" / "hooks"))
+
+    def test_code_lines_ratchet_ignores_comments_shrinks_and_blocks_tamper(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            (t / "src").mkdir()
+            (t / ".guard").mkdir()
+            # 3 code lines + blank + comments (both Python and TS block comments)
+            (t / "src" / "hot.py").write_text(
+                "# header comment\n\na = 1\nb = 2  # trailing\nc = 3\n",
+                encoding="utf-8",
+            )
+            (t / "src" / "view.ts").write_text(
+                "/*\n * multi-line\n * block comment\n */\n// single\nexport const x = 1;\nexport const y = 2;\n",
+                encoding="utf-8",
+            )
+            cfg = t / ".guard" / "ratchet.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "rules": [
+                            {
+                                "id": "hot-code-lines",
+                                "kind": "code_lines",
+                                "include": ["src/**/*.py", "src/**/*.ts"],
+                                "max_lines": 2,
+                                "ignore_comments": True,
+                                "baseline": {"src/hot.py": 3},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            git_init_commit(t)
+
+            # Passes: hot.py has 3 <= baseline 3; view.ts has 2 <= max_lines 2 (comments ignored).
+            ok = run_ratchet("check", "--root", d)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertNotIn("view.ts", ok.stdout)
+
+            # Adding more comments to view.ts still passes (comments aren't counted).
+            (t / "src" / "view.ts").write_text(
+                "/* block */\n// c1\n// c2\nexport const x = 1;\nexport const y = 2;\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(run_ratchet("check", "--root", d).returncode, 0)
+
+            # Adding 1 real code line to view.ts fails (> max_lines 2).
+            (t / "src" / "view.ts").write_text(
+                "export const x = 1;\nexport const y = 2;\nexport const z = 3;\n",
+                encoding="utf-8",
+            )
+            fail = run_ratchet("check", "--root", d)
+            self.assertEqual(fail.returncode, 1)
+            self.assertIn("有效代码 3 行 > 上限 2 行", fail.stderr)
+
+            # Raising max_lines or adding view.ts to baseline is blocked by anti-tamper.
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "rules": [
+                            {
+                                "id": "hot-code-lines",
+                                "kind": "code_lines",
+                                "include": ["src/**/*.py", "src/**/*.ts"],
+                                "max_lines": 3,
+                                "baseline": {"src/hot.py": 3},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tamper = run_ratchet("check", "--root", d)
+            self.assertEqual(tamper.returncode, 1)
+            self.assertIn("max_lines 被扩大", tamper.stderr)
+
+            # Restore config & view.ts, shrink hot.py down to 2 (<= max_lines) -> dropped from baseline.
+            subprocess.run(["git", "checkout", "--", ".guard/ratchet.json", "src/view.ts"], cwd=t, check=True)
+            (t / "src" / "hot.py").write_text("a = 1\nb = 2\n", encoding="utf-8")
+            sh = run_ratchet("shrink", "--root", d, "--write")
+            self.assertEqual(sh.returncode, 0, sh.stdout + sh.stderr)
+            updated = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertEqual(updated["rules"][0]["baseline"], {})
+
+            # Regression: JS/TS template string holding `/*` must NOT swallow following code,
+            # and trailing `a(); /* ... */` block comment must NOT inflate effective line count.
+            (t / "src" / "tpl.ts").write_text(
+                "const s = `\n/*\n`;\nforbidden();\n",
+                encoding="utf-8",
+            )
+            (t / "src" / "trailing.ts").write_text(
+                "a(); /*\ncomment body\n*/\nb();\n",
+                encoding="utf-8",
+            )
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "rules": [
+                            {
+                                "id": "no-forbidden",
+                                "pattern": r"\bforbidden\b",
+                                "include": ["src/tpl.ts"],
+                                "baseline": {},
+                            },
+                            {
+                                "id": "trailing-lines",
+                                "kind": "code_lines",
+                                "include": ["src/trailing.ts"],
+                                "max_lines": 2,
+                                "baseline": {},
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_tpl = run_ratchet("check", "--root", d, env={"ALLOW_GUARD_CHANGE": "1"})
+            self.assertEqual(r_tpl.returncode, 1)
+            self.assertIn("src/tpl.ts", r_tpl.stderr)
+            self.assertNotIn("src/trailing.ts", r_tpl.stderr)
+
+            # Regression: stale baseline <= max_lines must neither cap normal files below max_lines nor skip shrink write.
+            (t / "src" / "trailing.ts").write_text("a();\nb();\n", encoding="utf-8")
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "rules": [
+                            {
+                                "id": "trailing-lines",
+                                "kind": "code_lines",
+                                "include": ["src/trailing.ts"],
+                                "max_lines": 5,
+                                "baseline": {"src/trailing.ts": 2},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (t / "src" / "trailing.ts").write_text("a();\nb();\nc();\n", encoding="utf-8")
+            self.assertEqual(run_ratchet("check", "--root", d, env={"ALLOW_GUARD_CHANGE": "1"}).returncode, 0)
+            (t / "src" / "trailing.ts").write_text("a();\nb();\n", encoding="utf-8")
+            sh_stale = run_ratchet("shrink", "--root", d, "--write")
+            self.assertEqual(sh_stale.returncode, 0, sh_stale.stdout + sh_stale.stderr)
+            self.assertEqual(json.loads(cfg.read_text(encoding="utf-8"))["rules"][0]["baseline"], {})
+
+            # Regression: adding exclude=["**/*"] to disable an existing rule is blocked by anti-tamper.
+            git_init_commit(t)
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "rules": [
+                            {
+                                "id": "trailing-lines",
+                                "kind": "code_lines",
+                                "include": ["src/trailing.ts"],
+                                "exclude": ["**/*"],
+                                "max_lines": 5,
+                                "baseline": {},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            exc_tamper = run_ratchet("check", "--root", d)
+            self.assertEqual(exc_tamper.returncode, 1)
+            self.assertIn("新增了 exclude 豁免", exc_tamper.stderr)
+
+    def test_protected_paths_blocks_redline_on_agent_branch_and_hardens_bypasses(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            (t / ".github" / "workflows").mkdir(parents=True)
+            (t / "src").mkdir()
+            (t / ".guard").mkdir()
+            (t / ".github" / "workflows" / "ci.yml").write_text("name: CI\n", encoding="utf-8")
+            (t / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            cfg = t / ".guard" / "ratchet.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "protected_paths": [
+                            {
+                                "id": "agent-infra-redline",
+                                "branches": ["feat/agent-*"],
+                                "paths": [".github/**", ".guard/ratchet.json"],
+                                "reason": "自维护分支禁改基建",
+                            }
+                        ],
+                        "rules": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            git_init_commit(t)
+            git_env = {
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            }
+            subprocess.run(["git", "branch", "-M", "main"], cwd=t, env=git_env, check=True)
+
+            # Editing .github/workflows/ci.yml on main is allowed.
+            (t / ".github" / "workflows" / "ci.yml").write_text("name: CI v2\n", encoding="utf-8")
+            on_main = run_ratchet("check", "--root", d)
+            self.assertEqual(on_main.returncode, 0, on_main.stdout + on_main.stderr)
+            subprocess.run(["git", "checkout", "--", ".github/workflows/ci.yml"], cwd=t, env=git_env, check=True)
+
+            # Switch to feat/agent-42: editing src/app.py is allowed.
+            subprocess.run(["git", "switch", "-qc", "feat/agent-42"], cwd=t, env=git_env, check=True)
+            (t / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self.assertEqual(run_ratchet("check", "--root", d).returncode, 0)
+
+            # Regression #10: main moving ahead on .github/workflows/ci.yml must NOT trigger false positive on branch.
+            subprocess.run(["git", "switch", "-q", "main"], cwd=t, env=git_env, check=True)
+            (t / ".github" / "workflows" / "ci.yml").write_text("name: CI updated on main\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".github/workflows/ci.yml"], cwd=t, env=git_env, check=True)
+            subprocess.run(
+                ["git", "-c", f"core.hooksPath={os.devnull}", "commit", "-qm", "chore: main ci update"],
+                cwd=t,
+                env=git_env,
+                check=True,
+            )
+            subprocess.run(["git", "switch", "-q", "feat/agent-42"], cwd=t, env=git_env, check=True)
+            ok_main_ahead = run_ratchet("check", "--root", d, "--base", "main")
+            self.assertEqual(ok_main_ahead.returncode, 0, ok_main_ahead.stdout + ok_main_ahead.stderr)
+
+            # Regression #7: staged edit to .github/workflows/ci.yml masked by restoring worktree is still blocked!
+            ci_file = t / ".github" / "workflows" / "ci.yml"
+            orig_ci = ci_file.read_text(encoding="utf-8")
+            ci_file.write_text("name: CI staged hack\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".github/workflows/ci.yml"], cwd=t, env=git_env, check=True)
+            ci_file.write_text(orig_ci, encoding="utf-8")
+            blocked_staged = run_ratchet("check", "--root", d)
+            self.assertEqual(blocked_staged.returncode, 1)
+            self.assertIn("分支红线拦截", blocked_staged.stderr)
+            subprocess.run(["git", "reset", "-q", "HEAD", "--", ".github/workflows/ci.yml"], cwd=t, env=git_env, check=True)
+
+            # Regression #3: no --branch CLI override escape hatch exists.
+            no_branch_flag = run_ratchet("check", "--root", d, "--branch", "main")
+            self.assertNotEqual(no_branch_flag.returncode, 0)
+
+            # Regression #8: nonexistent explicit --base fails closed instead of silently skipping.
+            bad_base = run_ratchet("check", "--root", d, "--base", "nonexistent-ref-xyz")
+            self.assertEqual(bad_base.returncode, 1)
+            self.assertIn("无法解析基准提交", bad_base.stderr)
+
+            # Regression #1: deleting .guard/ratchet.json with --allow-missing-config is blocked AND still enforces redlines.
+            cfg.unlink()
+            ci_file.write_text("name: CI hacked after config delete\n", encoding="utf-8")
+            del_cfg = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "main")
+            self.assertEqual(del_cfg.returncode, 1)
+            self.assertIn("受保护配置文件 `.guard/ratchet.json` 被私自删除", del_cfg.stderr)
+            self.assertIn("分支红线拦截", del_cfg.stderr)
+            subprocess.run(["git", "checkout", "--", ".guard/ratchet.json", ".github/workflows/ci.yml"], cwd=t, env=git_env, check=True)
+
+            # Regression #2: committing tampered config (removing protected_paths) on branch is still caught by default check!
+            cfg.write_text(json.dumps({"version": 1, "rules": []}), encoding="utf-8")
+            subprocess.run(["git", "add", ".guard/ratchet.json"], cwd=t, env=git_env, check=True)
+            subprocess.run(
+                ["git", "-c", f"core.hooksPath={os.devnull}", "commit", "-qm", "chore: drop redline"],
+                cwd=t,
+                env=git_env,
+                check=True,
+            )
+            committed_tamper = run_ratchet("check", "--root", d)
+            self.assertEqual(committed_tamper.returncode, 1)
+            self.assertIn("红线规则 `agent-infra-redline` 被私自删除", committed_tamper.stderr)
+
+            # Regression #6: anonymous protected_paths rule without `id` is rejected even with ALLOW_GUARD_CHANGE=1.
+            cfg.write_text(
+                json.dumps({"version": 1, "protected_paths": [{"branches": ["feat/*"], "paths": [".github/**"]}], "rules": []}),
+                encoding="utf-8",
+            )
+            anon_err = run_ratchet("check", "--root", d, env={"ALLOW_GUARD_CHANGE": "1"})
+            self.assertEqual(anon_err.returncode, 1)
+            self.assertIn("缺少非空字符串 id", anon_err.stderr)
+            anon_real = run_ratchet("check", "--root", d)
+            self.assertEqual(anon_real.returncode, 1)
+            self.assertIn("缺少非空字符串 id", anon_real.stderr)
 
 
 if __name__ == "__main__":
