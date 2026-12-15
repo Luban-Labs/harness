@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import tokenize
 from typing import Any
 
@@ -60,6 +61,10 @@ JS_COMMENT_ESCAPE_RE = re.compile(
 JS_AS_ANY_RE = re.compile(r"\bas\s+any\b")
 RUST_ALLOW_ALL_RE = re.compile(r"#!?\[\s*allow\(\s*warnings\s*\)\s*\]")
 ASSERTION_RE = re.compile(r"(?:^\s*assert\b|\bassert\.\w+\(|\bexpect\()", re.MULTILINE)
+TRIVIAL_ASSERTION_RE = re.compile(
+    r"^\s*(?:assert\s+(?:True|1|not\s+False)(?:\s*,|\s*#|\s*$)|expect\(\s*true\s*\)\.toBe\(\s*true\s*\))",
+    re.IGNORECASE,
+)
 
 STARTER_CONFIG = {
     "version": 1,
@@ -225,8 +230,17 @@ def _scan_lines(path: Path, text: str, ignore_comments: bool) -> list[str]:
     return lines
 
 
-def _iter_repo_files(root: Path) -> list[tuple[str, Path]]:
-    results: list[tuple[str, Path]] = []
+def _iter_repo_files(root: Path, only_files: set[str] | None = None) -> tuple[list[tuple[str, Path]], bool]:
+    if only_files is not None:
+        results: list[tuple[str, Path]] = []
+        for rel in sorted(only_files):
+            fp = root / rel
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            results.append((rel, fp))
+        return results, False
+
+    results = []
     count = 0
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dp = Path(dirpath)
@@ -237,13 +251,13 @@ def _iter_repo_files(root: Path) -> list[tuple[str, Path]]:
         for fname in sorted(filenames):
             count += 1
             if count > MAX_FILES_PER_SCAN:
-                return results
+                return results, True
             fp = dp / fname
             if fp.is_symlink():
                 continue
             rel = fp.relative_to(root).as_posix()
             results.append((rel, fp))
-    return results
+    return results, False
 
 
 def _rule_kind(rule: dict[str, Any]) -> str:
@@ -262,31 +276,32 @@ def _evaluate_rule(
     root: Path,
     files: list[tuple[str, Path]],
     rule: dict[str, Any],
-) -> tuple[dict[str, list[int]], list[str]]:
+) -> tuple[dict[str, list[int]], list[str], set[str]]:
     rule_id = str(rule.get("id") or "<unnamed>")
     kind = _rule_kind(rule)
     if kind not in ("regex", "code_lines"):
-        return {}, [f"[{rule_id}] 不支持的规则类型 kind={kind!r}"]
+        return {}, [f"[{rule_id}] 不支持的规则类型 kind={kind!r}"], set()
 
     regex: re.Pattern[str] | None = None
     if kind == "regex":
         raw_pattern = rule.get("pattern")
         if not isinstance(raw_pattern, str) or not raw_pattern:
-            return {}, [f"[{rule_id}] 缺少合法的 pattern"]
+            return {}, [f"[{rule_id}] 缺少合法的 pattern"], set()
         flags = 0 if rule.get("case_sensitive", True) else re.IGNORECASE
         try:
             regex = re.compile(raw_pattern, flags)
         except re.error as exc:
-            return {}, [f"[{rule_id}] 正则无效: {exc}"]
+            return {}, [f"[{rule_id}] 正则无效: {exc}"], set()
     else:
         if _rule_max_lines(rule) is None:
-            return {}, [f"[{rule_id}] code_lines 规则缺少非负整数 max_lines"]
+            return {}, [f"[{rule_id}] code_lines 规则缺少非负整数 max_lines"], set()
 
     includes = [_glob_to_regex(p) for p in (rule.get("include") or ["**/*"]) if isinstance(p, str)]
     excludes = [_glob_to_regex(p) for p in (rule.get("exclude") or []) if isinstance(p, str)]
     ignore_comments = bool(rule.get("ignore_comments", True))
 
     hits: dict[str, list[int]] = {}
+    skipped: set[str] = set()
     for rel, fp in files:
         if includes and not _matches_any(rel, includes):
             continue
@@ -294,9 +309,11 @@ def _evaluate_rule(
             continue
         try:
             if fp.stat().st_size > MAX_FILE_BYTES:
+                skipped.add(rel)
                 continue
             text = fp.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            skipped.add(rel)
             continue
         lines = _scan_lines(fp, text, ignore_comments)
         matched_lines: list[int] = []
@@ -311,7 +328,7 @@ def _evaluate_rule(
                     matched_lines.append(lineno)
         if matched_lines:
             hits[rel] = matched_lines
-    return hits, []
+    return hits, [], skipped
 
 
 def check_baseline_tamper(
@@ -406,24 +423,65 @@ def check_baseline_tamper(
     return violations
 
 
-def _run_git(root: Path, args: list[str]) -> subprocess.CompletedProcess[str] | None:
+def _run_git(root: Path, args: list[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str] | None:
     try:
         return subprocess.run(
             ["git", "--no-pager", *args],
             cwd=root,
             capture_output=True,
             text=True,
-            timeout=10.0,
+            timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
 
 
-def _git_show_text(root: Path, ref: str, rel_posix: str) -> str | None:
+def _run_git_checked(
+    root: Path,
+    args: list[str],
+    *,
+    strict: bool,
+    label: str,
+) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+    proc = _run_git(root, args)
+    if proc is None:
+        if strict:
+            return None, f"Git 检查失败（{label} 超时或无法执行），门禁按 fail-closed 拒绝放行"
+        return None, None
+    if proc.returncode != 0:
+        if strict:
+            detail = (proc.stderr or "").strip().splitlines()[:1]
+            suffix = f": {detail[0][:100]}" if detail else ""
+            return None, f"Git 检查失败（{label} 退出码 {proc.returncode}{suffix}），门禁按 fail-closed 拒绝放行"
+        return None, None
+    return proc, None
+
+
+def _git_show_text_checked(
+    root: Path,
+    ref: str,
+    rel_posix: str,
+    *,
+    strict: bool = False,
+) -> tuple[str | None, str | None]:
     proc = _run_git(root, ["show", f"{ref}:{rel_posix}"])
-    if proc is None or proc.returncode != 0:
-        return None
-    return proc.stdout
+    if proc is None:
+        if strict:
+            return None, f"Git 读取基准文件失败（{ref}:{rel_posix} 超时或无法执行），门禁按 fail-closed 拒绝放行"
+        return None, None
+    if proc.returncode != 0:
+        # Exit 128 on a verified commit ref means the path did not exist at that ref.
+        if proc.returncode == 128:
+            return None, None
+        if strict:
+            return None, f"Git 读取基准文件失败（{ref}:{rel_posix} 退出码 {proc.returncode}），门禁按 fail-closed 拒绝放行"
+        return None, None
+    return proc.stdout, None
+
+
+def _git_show_text(root: Path, ref: str, rel_posix: str) -> str | None:
+    text, _ = _git_show_text_checked(root, ref, rel_posix, strict=False)
+    return text
 
 
 def _git_show_json(root: Path, ref: str, config_rel: str) -> dict[str, Any] | None:
@@ -509,18 +567,24 @@ def _diff_baseline_growth(old: Any, new: Any, path: str = "") -> list[str]:
     return added
 
 
-def _parse_added_lines_by_file(unified_diff: str) -> dict[str, list[str]]:
-    by_file: dict[str, list[str]] = {}
+def _parse_diff_lines_by_file(unified_diff: str) -> dict[str, tuple[list[str], list[str]]]:
+    by_file: dict[str, tuple[list[str], list[str]]] = {}
     current = ""
     for line in unified_diff.splitlines():
         if line.startswith("+++ b/"):
             current = line[6:]
-            by_file.setdefault(current, [])
+            by_file.setdefault(current, ([], []))
         elif line.startswith("+++ "):
             current = ""
         elif current and line.startswith("+") and not line.startswith("+++"):
-            by_file[current].append(line[1:])
+            by_file[current][0].append(line[1:])
+        elif current and line.startswith("-") and not line.startswith("---"):
+            by_file[current][1].append(line[1:])
     return by_file
+
+
+def _parse_added_lines_by_file(unified_diff: str) -> dict[str, list[str]]:
+    return {rel: pair[0] for rel, pair in _parse_diff_lines_by_file(unified_diff).items()}
 
 
 def _py_comment_text(line: str) -> str:
@@ -545,32 +609,62 @@ def _count_assertions(text: str) -> int:
     return len(ASSERTION_RE.findall(text))
 
 
-def check_invariants_tamper(root: Path, ref: str) -> list[str]:
+def check_invariants_tamper(
+    root: Path,
+    ref: str,
+    *,
+    strict_git: bool = True,
+    only_files: set[str] | None = None,
+) -> list[str]:
     """Block unauthorized deletion/weakening of tests/invariants/ and *baseline*.json vs git ref."""
-    ref_ok = _run_git(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
-    if ref_ok is None or ref_ok.returncode != 0:
+    ref_ok, ref_err = _run_git_checked(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"], strict=strict_git, label=f"rev-parse {ref}")
+    if ref_err:
+        return [ref_err]
+    if ref_ok is None:
         return []
 
     violations: list[str] = []
 
-    del_proc = _run_git(root, ["diff", "--name-only", "--no-renames", "--diff-filter=D", ref])
-    if del_proc and del_proc.returncode == 0:
+    del_proc, del_err = _run_git_checked(
+        root,
+        ["diff", "--name-only", "--no-renames", "--diff-filter=D", ref],
+        strict=strict_git,
+        label=f"diff --diff-filter=D {ref}",
+    )
+    if del_err:
+        return [del_err]
+    if del_proc:
         for rel in del_proc.stdout.splitlines():
             rel = rel.strip()
             if not rel or _is_skipped_diff_path(rel):
                 continue
+            if only_files is not None and rel not in only_files:
+                continue
             if _is_invariants_any_file(rel) or _is_baseline_json(rel):
                 violations.append(f"不变量防篡改：禁止私自删除受保护文件 `{rel}`")
 
-    diff_proc = _run_git(root, ["diff", "--unified=0", "--no-color", "--no-renames", "--diff-filter=AM", ref])
-    if diff_proc and diff_proc.returncode == 0 and diff_proc.stdout.strip():
-        added_by_file = _parse_added_lines_by_file(diff_proc.stdout)
-        for rel, added_lines in sorted(added_by_file.items()):
+    diff_proc, diff_err = _run_git_checked(
+        root,
+        ["diff", "--unified=0", "--no-color", "--no-renames", "--diff-filter=AM", ref],
+        strict=strict_git,
+        label=f"diff --diff-filter=AM {ref}",
+    )
+    if diff_err:
+        violations.append(diff_err)
+        return violations
+    if diff_proc and diff_proc.stdout.strip():
+        diff_by_file = _parse_diff_lines_by_file(diff_proc.stdout)
+        for rel, (added_lines, removed_lines) in sorted(diff_by_file.items()):
             if _is_skipped_diff_path(rel):
+                continue
+            if only_files is not None and rel not in only_files:
                 continue
             full = root / rel
             if _is_invariants_code_file(rel):
-                old_text = _git_show_text(root, ref, rel)
+                old_text, show_err = _git_show_text_checked(root, ref, rel, strict=strict_git)
+                if show_err:
+                    violations.append(show_err)
+                    continue
                 if old_text is not None and full.is_file():
                     try:
                         new_text = full.read_text(encoding="utf-8", errors="replace")
@@ -583,17 +677,34 @@ def check_invariants_tamper(root: Path, ref: str) -> list[str]:
                             violations.append(
                                 f"不变量防篡改：`{rel}` 断言数被削减 ({old_cnt} -> {new_cnt})"
                             )
-                if Path(rel).suffix.lower() in PY_EXTS:
-                    for raw in added_lines:
-                        stripped = raw.strip()
-                        if not stripped or stripped.startswith("#") or GUARD_ALLOW_MARKER in raw:
-                            continue
-                        if PY_INVARIANT_SKIP_RE.search(raw):
-                            violations.append(
-                                f"不变量防篡改：`{rel}` 禁止新增跳过标记（{stripped[:80]}）"
-                            )
+                added_stripped = {a.strip() for a in added_lines}
+                for raw in added_lines:
+                    stripped = raw.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    if Path(rel).suffix.lower() in PY_EXTS and GUARD_ALLOW_MARKER not in raw and PY_INVARIANT_SKIP_RE.search(raw):
+                        violations.append(
+                            f"不变量防篡改：`{rel}` 禁止新增跳过标记（{stripped[:80]}）"
+                        )
+                    if TRIVIAL_ASSERTION_RE.search(raw):
+                        violations.append(
+                            f"不变量防篡改：`{rel}` 禁止新增恒真占位断言（{stripped[:80]}）"
+                        )
+                for rem in removed_lines:
+                    rem_s = rem.strip()
+                    if not rem_s or rem_s.startswith("#"):
+                        continue
+                    if ASSERTION_RE.search(rem) and rem_s not in added_stripped:
+                        violations.append(
+                            f"不变量防篡改：`{rel}` 修改或削弱了已有断言（{rem_s[:80]}）；"
+                            "确属契约变更请经独立审批后设 ALLOW_GUARD_CHANGE=1"
+                        )
+                        break
             elif _is_baseline_json(rel):
-                old_text = _git_show_text(root, ref, rel)
+                old_text, show_err = _git_show_text_checked(root, ref, rel, strict=strict_git)
+                if show_err:
+                    violations.append(show_err)
+                    continue
                 if old_text is not None and full.is_file():
                     try:
                         old_obj = json.loads(old_text)
@@ -610,22 +721,46 @@ def check_invariants_tamper(root: Path, ref: str) -> list[str]:
     return violations
 
 
-def check_escape_hatches_diff(root: Path, ref: str) -> list[str]:
+def check_escape_hatches_diff(
+    root: Path,
+    ref: str,
+    *,
+    strict_git: bool = True,
+    only_files: set[str] | None = None,
+) -> list[str]:
     """Block newly added lint/type escape hatches vs git ref unless annotated with `guard-allow:`."""
-    ref_ok = _run_git(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
-    if ref_ok is None or ref_ok.returncode != 0:
+    ref_ok, ref_err = _run_git_checked(root, ["rev-parse", "--verify", f"{ref}^{{commit}}"], strict=strict_git, label=f"rev-parse {ref}")
+    if ref_err:
+        return [ref_err]
+    if ref_ok is None:
         return []
 
     added_by_file: dict[str, list[str]] = {}
-    diff_proc = _run_git(root, ["diff", "--unified=0", "--no-color", "--no-renames", "--diff-filter=ACMR", ref])
-    if diff_proc and diff_proc.returncode == 0 and diff_proc.stdout.strip():
+    diff_proc, diff_err = _run_git_checked(
+        root,
+        ["diff", "--unified=0", "--no-color", "--no-renames", "--diff-filter=ACMR", ref],
+        strict=strict_git,
+        label=f"diff --diff-filter=ACMR {ref}",
+    )
+    if diff_err:
+        return [diff_err]
+    if diff_proc and diff_proc.stdout.strip():
         added_by_file.update(_parse_added_lines_by_file(diff_proc.stdout))
 
-    untracked = _run_git(root, ["ls-files", "--others", "--exclude-standard"])
-    if untracked and untracked.returncode == 0:
+    untracked, unt_err = _run_git_checked(
+        root,
+        ["ls-files", "--others", "--exclude-standard"],
+        strict=strict_git,
+        label="ls-files --others",
+    )
+    if unt_err:
+        return [unt_err]
+    if untracked:
         for rel in untracked.stdout.splitlines()[:100]:
             rel = rel.strip()
             if not rel or rel in added_by_file or _is_skipped_diff_path(rel):
+                continue
+            if only_files is not None and rel not in only_files:
                 continue
             if Path(rel).suffix.lower() not in CODE_EXTS:
                 continue
@@ -639,6 +774,8 @@ def check_escape_hatches_diff(root: Path, ref: str) -> list[str]:
     violations: list[str] = []
     for rel, lines in sorted(added_by_file.items()):
         if _is_skipped_diff_path(rel):
+            continue
+        if only_files is not None and rel not in only_files:
             continue
         ext = Path(rel).suffix.lower()
         if ext not in CODE_EXTS:
@@ -739,30 +876,46 @@ def _resolve_effective_base(root: Path, base_ref: str | None) -> tuple[str | Non
     return (best_mb or head_sha), None
 
 
-def _changed_files_for_branch(root: Path, effective_ref: str | None) -> list[str]:
+def _changed_files_for_branch(
+    root: Path,
+    effective_ref: str | None,
+    *,
+    strict_git: bool = True,
+) -> tuple[list[str], list[str]]:
     """Collect changed/added/deleted paths across branch commits, staged index, working tree, and untracked files."""
     changed: set[str] = set()
+    errors: list[str] = []
 
-    def _collect_diff(args: list[str]) -> None:
-        proc = _run_git(root, ["diff", "--name-only", "-z", "--no-renames", *args])
-        if proc and proc.returncode == 0:
+    def _collect_diff(args: list[str], label: str) -> None:
+        proc, err = _run_git_checked(root, ["diff", "--name-only", "-z", "--no-renames", *args], strict=strict_git, label=label)
+        if err:
+            errors.append(err)
+            return
+        if proc:
             for item in proc.stdout.split("\0"):
                 if item:
                     changed.add(item)
 
     if effective_ref:
         # Working tree vs effective_ref AND staged index vs effective_ref (catches staged edits masked by worktree revert).
-        _collect_diff([effective_ref])
-        _collect_diff(["--cached", effective_ref])
-    # Also check staged vs HEAD directly so staged changes are never missed.
-    _collect_diff(["--cached"])
+        _collect_diff([effective_ref], f"diff {effective_ref}")
+        _collect_diff(["--cached", effective_ref], f"diff --cached {effective_ref}")
+        # Also check staged vs HEAD directly so staged changes are never missed.
+        _collect_diff(["--cached"], "diff --cached")
 
-    untracked = _run_git(root, ["ls-files", "--others", "--exclude-standard", "-z"])
-    if untracked and untracked.returncode == 0:
+    untracked, unt_err = _run_git_checked(
+        root,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        strict=strict_git and effective_ref is not None,
+        label="ls-files --others",
+    )
+    if unt_err:
+        errors.append(unt_err)
+    elif untracked:
         for item in untracked.stdout.split("\0"):
             if item:
                 changed.add(item)
-    return sorted(changed)
+    return sorted(changed), errors
 
 
 def _parse_protected_paths(
@@ -810,6 +963,8 @@ def check_protected_paths(
     effective_ref: str | None = None,
     branch: str | None = None,
     include_schema_errors: bool = True,
+    strict_git: bool = True,
+    only_files: set[str] | None = None,
 ) -> list[str]:
     """Block changes to red-line paths when running on matching restricted branches."""
     parsed, schema_errors = _parse_protected_paths(config)
@@ -826,7 +981,10 @@ def check_protected_paths(
     if not matching_rules:
         return violations
 
-    changed = _changed_files_for_branch(root, effective_ref)
+    changed, git_errors = _changed_files_for_branch(root, effective_ref, strict_git=strict_git)
+    violations.extend(git_errors)
+    if only_files is not None:
+        changed = [rel for rel in changed if rel in only_files]
     for pid, path_pats, reason in matching_rules:
         hit_paths = [rel for rel in changed if _matches_any(rel, path_pats)]
         if hit_paths:
@@ -845,6 +1003,8 @@ def evaluate_config(
     block_escape_hatches: bool = False,
     branch: str | None = None,
     expected_config_rel: str | None = None,
+    strict_git: bool = True,
+    only_files: set[str] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return (violations, shrinkable_tips) for ratchet rules, protected_paths, and anti-tamper checks."""
     config: dict[str, Any] = {"version": 1, "rules": []}
@@ -874,51 +1034,69 @@ def evaluate_config(
     _, prot_schema_errors = _parse_protected_paths(config)
     violations.extend(prot_schema_errors)
 
-    if os.environ.get("ALLOW_GUARD_CHANGE") != "1":
-        old_cfg: dict[str, Any] | None = None
-        if effective_ref and config_rel:
-            old_raw = _git_show_text(root, effective_ref, config_rel)
-            if old_raw is not None:
-                try:
-                    parsed_old = json.loads(old_raw)
-                    if isinstance(parsed_old, dict):
-                        old_cfg = parsed_old
-                except json.JSONDecodeError:
-                    old_cfg = None
-                if config_path is None:
-                    violations.append(f"基线防篡改：受保护配置文件 `{config_rel}` 被私自删除")
-                elif old_cfg is not None:
-                    violations.extend(check_baseline_tamper(old_cfg, config))
-        if effective_ref:
-            violations.extend(check_invariants_tamper(root, effective_ref))
-        # Enforce protected_paths from current config; if deleted, also enforce from baseline config.
-        prot_violations = check_protected_paths(
-            root,
-            config,
-            effective_ref=effective_ref,
-            branch=branch,
-            include_schema_errors=False,
-        )
-        if config_path is None and old_cfg is not None:
-            prot_violations.extend(
-                check_protected_paths(root, old_cfg, effective_ref=effective_ref, branch=branch)
+    old_cfg: dict[str, Any] | None = None
+    old_cfg_existed = False
+    if effective_ref and config_rel:
+        old_raw, show_err = _git_show_text_checked(root, effective_ref, config_rel, strict=strict_git)
+        if show_err:
+            violations.append(show_err)
+        elif old_raw is not None:
+            old_cfg_existed = True
+            try:
+                parsed_old = json.loads(old_raw)
+                if isinstance(parsed_old, dict):
+                    old_cfg = parsed_old
+            except json.JSONDecodeError:
+                old_cfg = None
+
+    # Branch red-lines are NEVER bypassed by ALLOW_GUARD_CHANGE=1.
+    prot_violations = check_protected_paths(
+        root,
+        config,
+        effective_ref=effective_ref,
+        branch=branch,
+        include_schema_errors=False,
+        strict_git=strict_git,
+        only_files=only_files,
+    )
+    if config_path is None and old_cfg is not None:
+        prot_violations.extend(
+            check_protected_paths(
+                root,
+                old_cfg,
+                effective_ref=effective_ref,
+                branch=branch,
+                strict_git=strict_git,
+                only_files=only_files,
             )
-        violations.extend(prot_violations)
+        )
+    violations.extend(prot_violations)
+
+    if os.environ.get("ALLOW_GUARD_CHANGE") != "1":
+        if old_cfg_existed:
+            if config_path is None:
+                violations.append(f"基线防篡改：受保护配置文件 `{config_rel}` 被私自删除")
+            elif old_cfg is not None:
+                violations.extend(check_baseline_tamper(old_cfg, config))
+        if effective_ref:
+            violations.extend(check_invariants_tamper(root, effective_ref, strict_git=strict_git, only_files=only_files))
         if effective_ref and (block_escape_hatches or bool(config.get("block_escape_hatches", False))):
-            violations.extend(check_escape_hatches_diff(root, effective_ref))
+            violations.extend(check_escape_hatches_diff(root, effective_ref, strict_git=strict_git, only_files=only_files))
 
     rules = config.get("rules") or []
     if not rules:
         return violations, tips
 
-    files = _iter_repo_files(root)
+    files, truncated = _iter_repo_files(root, only_files=only_files)
+    if truncated:
+        violations.append(f"扫描不完整：仓库文件数超过上限 {MAX_FILES_PER_SCAN}，棘轮检查结果不可信")
     for rule in rules:
         if not isinstance(rule, dict):
             continue
         rule_id = str(rule.get("id") or "<unnamed>")
         kind = _rule_kind(rule)
         max_lines = _rule_max_lines(rule) if kind == "code_lines" else 0
-        hits, rule_errors = _evaluate_rule(root, files, rule)
+        hits, rule_errors, skipped_rels = _evaluate_rule(root, files, rule)
         violations.extend(rule_errors)
         if rule_errors:
             continue
@@ -929,8 +1107,17 @@ def evaluate_config(
                 if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
                     baseline[str(k).replace("\\", "/")] = v
 
-        all_paths = sorted(set(hits.keys()) | set(baseline.keys()))
+        for srel in sorted(skipped_rels):
+            if srel in baseline or kind == "code_lines":
+                violations.append(f"[{rule_id}] 扫描不完整：无法完整读取 `{srel}`（超过大小上限或读取失败）")
+
+        if only_files is not None:
+            all_paths = sorted(set(hits.keys()) | (set(baseline.keys()) & only_files))
+        else:
+            all_paths = sorted(set(hits.keys()) | set(baseline.keys()))
         for rel in all_paths:
+            if rel in skipped_rels:
+                continue
             lines = hits.get(rel, [])
             cur = len(lines)
             default_cap = max_lines if (kind == "code_lines" and max_lines is not None) else 0
@@ -956,12 +1143,14 @@ def evaluate_config(
 
 
 def shrink_config(root: Path, config_path: Path, *, write: bool = False) -> tuple[list[str], dict[str, Any]]:
-    """Compute a strictly non-increasing baseline tightening; never raises counts."""
+    """Compute a strictly non-increasing baseline tightening; never raises counts or drops unreadable files."""
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or not isinstance(config.get("rules"), list):
         raise ValueError(f"棘轮配置格式错误: {config_path}")
 
-    files = _iter_repo_files(root)
+    files, truncated = _iter_repo_files(root)
+    if truncated:
+        raise RuntimeError(f"仓库文件数超过扫描上限 {MAX_FILES_PER_SCAN}，拒绝执行 shrink 以免误删基线")
     changes: list[str] = []
     updated = json.loads(json.dumps(config))
 
@@ -971,7 +1160,7 @@ def shrink_config(root: Path, config_path: Path, *, write: bool = False) -> tupl
         rule_id = str(rule.get("id") or "<unnamed>")
         kind = _rule_kind(rule)
         drop_at = (_rule_max_lines(rule) or 0) if kind == "code_lines" else 0
-        hits, rule_errors = _evaluate_rule(root, files, rule)
+        hits, rule_errors, skipped_rels = _evaluate_rule(root, files, rule)
         if rule_errors:
             continue
         baseline = rule.get("baseline")
@@ -983,7 +1172,12 @@ def shrink_config(root: Path, config_path: Path, *, write: bool = False) -> tupl
             if not isinstance(old_val, int) or isinstance(old_val, bool):
                 new_baseline[rel] = old_val
                 continue
-            cur = len(hits.get(rel.replace("\\", "/"), []))
+            rel_norm = rel.replace("\\", "/")
+            if rel_norm in skipped_rels:
+                # Preserve baseline untouched when the file was skipped (oversized/unreadable).
+                new_baseline[rel] = old_val
+                continue
+            cur = len(hits.get(rel_norm, []))
             tightened = min(old_val, cur)
             if tightened <= drop_at:
                 if kind == "code_lines" and drop_at > 0:
@@ -1019,13 +1213,50 @@ def init_scaffold(target: Path) -> list[str]:
     return created
 
 
-def reminder(cwd: Path, root: Path) -> str | None:
-    """Optional Stop-hook reminder for stop_guard.py; silent when `.guard/ratchet.json` is absent."""
+def reminder(cwd: Path, root: Path, payload: dict[str, Any] | None = None) -> str | None:
+    """Optional Stop-hook reminder for stop_guard.py; gates on current-turn edits when payload is provided."""
     try:
-        cfg = root / DEFAULT_CONFIG_REL
-        if not cfg.is_file():
-            return None
-        violations, _ = evaluate_config(root, cfg)
+        targets: list[tuple[Path, set[str] | None]] = []
+        if payload is not None:
+            from stop_evidence import edit_paths, locate, turn_edits, worktree_roots
+
+            deadline = time.monotonic() + 2.0
+            edits = turn_edits(payload, deadline)
+            if not edits:
+                return None
+            roots = worktree_roots(cwd, deadline)
+            if not roots:
+                roots = [Path(root).resolve()]
+            by_wt: dict[Path, set[str]] = {}
+            for _, tool, data in edits:
+                for value, _, _ in edit_paths(tool, data):
+                    located = locate(value, roots)
+                    if located is not None:
+                        _, wt, rel = located
+                        by_wt.setdefault(wt, set()).add(rel)
+            if not by_wt:
+                return None
+            for wt, rels in sorted(by_wt.items()):
+                # Full scan only when the ratchet config itself was touched; otherwise check only files edited this turn.
+                scope = None if DEFAULT_CONFIG_REL in rels else rels
+                targets.append((wt, scope))
+        else:
+            targets.append((Path(root).resolve(), None))
+
+        violations: list[str] = []
+        for wt, only_files in targets:
+            cfg = wt / DEFAULT_CONFIG_REL
+            cfg_arg: Path | None = cfg if cfg.is_file() else None
+            if cfg_arg is None and (only_files is None or DEFAULT_CONFIG_REL not in only_files):
+                continue
+            wt_violations, _ = evaluate_config(
+                wt,
+                cfg_arg,
+                expected_config_rel=DEFAULT_CONFIG_REL,
+                strict_git=False,
+                only_files=only_files,
+            )
+            violations.extend(wt_violations)
         if not violations:
             return None
         preview = "; ".join(violations[:3])
@@ -1095,7 +1326,11 @@ def _cmd_shrink(args: argparse.Namespace) -> int:
     if not cfg.is_file():
         print(f"未找到棘轮配置 {cfg}", file=sys.stderr)
         return 1
-    changes, _ = shrink_config(root, cfg, write=args.write)
+    try:
+        changes, _ = shrink_config(root, cfg, write=args.write)
+    except (ValueError, RuntimeError) as exc:
+        print(f"[ratchet] {exc}", file=sys.stderr)
+        return 1
     if not changes:
         print("基线已是当前最紧值，无需缩减。")
         return 0

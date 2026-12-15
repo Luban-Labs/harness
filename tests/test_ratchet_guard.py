@@ -596,6 +596,136 @@ class RatchetGuardTest(unittest.TestCase):
             self.assertEqual(anon_real.returncode, 1)
             self.assertIn("缺少非空字符串 id", anon_real.stderr)
 
+    def test_hardening_redline_not_bypassed_by_allow_guard_change_and_slash_branch(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            (t / "windows").mkdir()
+            (t / ".guard").mkdir()
+            (t / "windows" / "run.ps1").write_text("Write-Host ok\n", encoding="utf-8")
+            cfg = t / ".guard" / "ratchet.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "protected_paths": [
+                            {
+                                "id": "agent-redline",
+                                "branches": ["feat/agent-**"],
+                                "paths": ["windows/**"],
+                                "reason": "禁改 Windows 运维脚本",
+                            }
+                        ],
+                        "rules": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            git_init_commit(t)
+            git_env = {
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "t@example.invalid",
+            }
+            subprocess.run(["git", "branch", "-M", "main"], cwd=t, env=git_env, check=True)
+            subprocess.run(["git", "switch", "-qc", "feat/agent-123/fix"], cwd=t, env=git_env, check=True)
+            (t / "windows" / "run.ps1").write_text("Write-Host hacked\n", encoding="utf-8")
+
+            # Slash branch name feat/agent-123/fix is matched AND ALLOW_GUARD_CHANGE=1 cannot bypass redline.
+            res = run_ratchet("check", "--root", d, env={"ALLOW_GUARD_CHANGE": "1"})
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("分支红线拦截", res.stderr)
+
+    def test_invariants_blocks_semantic_assertion_replacement_and_trivial_tautology(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = Path(d)
+            (t / "tests" / "invariants").mkdir(parents=True)
+            inv = t / "tests" / "invariants" / "test_guard.py"
+            inv.write_text("def test_rule():\n    errors = []\n    assert not errors\n", encoding="utf-8")
+            git_init_commit(t)
+
+            # Replacing `assert not errors` with `assert True` keeps count=1 but MUST be blocked!
+            inv.write_text("def test_rule():\n    errors = []\n    assert True\n", encoding="utf-8")
+            res = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "HEAD")
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("恒真占位断言", res.stderr)
+            self.assertIn("修改或削弱了已有断言", res.stderr)
+
+            # Purely adding a new assertion without altering existing ones still passes.
+            inv.write_text("def test_rule():\n    errors = []\n    assert not errors\n    assert len(errors) == 0\n", encoding="utf-8")
+            ok = run_ratchet("check", "--root", d, "--allow-missing-config", "--base", "HEAD")
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_strict_git_failure_fails_closed_and_oversized_file_not_dropped_by_shrink(self):
+        sys.path.insert(0, str(ROOT / ".claude" / "hooks"))
+        try:
+            import ratchet_guard
+
+            with tempfile.TemporaryDirectory() as d:
+                t = Path(d)
+                (t / "src").mkdir()
+                (t / ".guard").mkdir()
+                big = t / "src" / "huge.py"
+                big.write_text("x = 1\n" * 5, encoding="utf-8")
+                cfg = t / ".guard" / "ratchet.json"
+                cfg.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "rules": [
+                                {
+                                    "id": "lines",
+                                    "kind": "code_lines",
+                                    "include": ["src/**/*.py"],
+                                    "max_lines": 2,
+                                    "baseline": {"src/huge.py": 5},
+                                }
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                git_init_commit(t)
+
+                # Oversized/skipped file must NOT be treated as 0 lines or dropped by shrink!
+                orig_limit = ratchet_guard.MAX_FILE_BYTES
+                try:
+                    ratchet_guard.MAX_FILE_BYTES = 10
+                    violations, _ = ratchet_guard.evaluate_config(t, cfg)
+                    self.assertTrue(any("扫描不完整" in v for v in violations), violations)
+                    changes, updated = ratchet_guard.shrink_config(t, cfg, write=False)
+                    self.assertEqual(changes, [])
+                    self.assertEqual(updated["rules"][0]["baseline"], {"src/huge.py": 5})
+                finally:
+                    ratchet_guard.MAX_FILE_BYTES = orig_limit
+
+                # Git failure in strict_git=True fails closed instead of silently returning OK.
+                orig_run = ratchet_guard._run_git
+                try:
+                    ratchet_guard._run_git = lambda *_a, **_kw: None
+                    violations = ratchet_guard.check_invariants_tamper(t, "HEAD", strict_git=True)
+                    self.assertTrue(any("fail-closed" in v for v in violations), violations)
+                finally:
+                    ratchet_guard._run_git = orig_run
+
+            # Stop reminder returns None when payload indicates a read-only turn (no edits).
+            with tempfile.TemporaryDirectory() as d:
+                t = Path(d)
+                (t / ".guard").mkdir()
+                (t / "a.py").write_text("bad_call()\n", encoding="utf-8")
+                (t / ".guard" / "ratchet.json").write_text(
+                    json.dumps({"version": 1, "rules": [{"id": "no-bad", "pattern": r"\bbad_call\b", "include": ["**/*.py"], "baseline": {}}]}),
+                    encoding="utf-8",
+                )
+                transcript = t / "session.jsonl"
+                transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "hi"}}) + "\n", encoding="utf-8")
+                self.assertIsNone(ratchet_guard.reminder(t, t, payload={"transcript_path": str(transcript)}))
+        finally:
+            sys.path.remove(str(ROOT / ".claude" / "hooks"))
+
 
 if __name__ == "__main__":
     unittest.main()
