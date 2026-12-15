@@ -79,7 +79,9 @@ Rules:
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     """Convert a POSIX glob with `**` support into a compiled fullmatch regex."""
-    pat = pattern.replace("\\", "/").lstrip("./")
+    pat = pattern.replace("\\", "/").lstrip("/")
+    while pat.startswith("./"):
+        pat = pat[2:]
     i = 0
     n = len(pat)
     out = ["^"]
@@ -146,15 +148,78 @@ def _strip_python_comments(text: str) -> list[str]:
     return ["".join(chars) for chars in mutable]
 
 
+def _strip_c_style_comments(text: str) -> list[str]:
+    """Strip // and /* ... */ comments outside string/template literals while preserving line count."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    state = "normal"  # normal | single | double | backtick | line_comment | block_comment
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "normal":
+            if ch == "/" and nxt == "/":
+                state = "line_comment"
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                state = "block_comment"
+                i += 2
+                continue
+            if ch == "'":
+                state = "single"
+            elif ch == '"':
+                state = "double"
+            elif ch == "`":
+                state = "backtick"
+            out.append(ch)
+            i += 1
+        elif state in ("single", "double"):
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            out.append(ch)
+            if (state == "single" and ch == "'") or (state == "double" and ch == '"') or ch == "\n":
+                state = "normal"
+            i += 1
+        elif state == "backtick":
+            if ch == "\\" and i + 1 < n:
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            out.append(ch)
+            if ch == "`":
+                state = "normal"
+            i += 1
+        elif state == "line_comment":
+            if ch == "\n":
+                out.append("\n")
+                state = "normal"
+            i += 1
+        elif state == "block_comment":
+            if ch == "*" and nxt == "/":
+                out.append(" ")
+                state = "normal"
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+    return "".join(out).splitlines()
+
+
 def _scan_lines(path: Path, text: str, ignore_comments: bool) -> list[str]:
     if not ignore_comments:
         return text.splitlines()
     ext = path.suffix.lower()
     if ext == ".py":
         return _strip_python_comments(text)
-    lines = text.splitlines()
     if ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".c", ".cpp", ".h"}:
-        return ["" if line.lstrip().startswith("//") else line for line in lines]
+        return _strip_c_style_comments(text)
+    lines = text.splitlines()
     if ext in {".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml"}:
         return ["" if line.lstrip().startswith("#") else line for line in lines]
     return lines
@@ -181,20 +246,41 @@ def _iter_repo_files(root: Path) -> list[tuple[str, Path]]:
     return results
 
 
+def _rule_kind(rule: dict[str, Any]) -> str:
+    raw = rule.get("kind")
+    return str(raw) if isinstance(raw, str) and raw else "regex"
+
+
+def _rule_max_lines(rule: dict[str, Any]) -> int | None:
+    raw = rule.get("max_lines")
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return None
+
+
 def _evaluate_rule(
     root: Path,
     files: list[tuple[str, Path]],
     rule: dict[str, Any],
 ) -> tuple[dict[str, list[int]], list[str]]:
     rule_id = str(rule.get("id") or "<unnamed>")
-    raw_pattern = rule.get("pattern")
-    if not isinstance(raw_pattern, str) or not raw_pattern:
-        return {}, [f"[{rule_id}] 缺少合法的 pattern"]
-    flags = 0 if rule.get("case_sensitive", True) else re.IGNORECASE
-    try:
-        regex = re.compile(raw_pattern, flags)
-    except re.error as exc:
-        return {}, [f"[{rule_id}] 正则无效: {exc}"]
+    kind = _rule_kind(rule)
+    if kind not in ("regex", "code_lines"):
+        return {}, [f"[{rule_id}] 不支持的规则类型 kind={kind!r}"]
+
+    regex: re.Pattern[str] | None = None
+    if kind == "regex":
+        raw_pattern = rule.get("pattern")
+        if not isinstance(raw_pattern, str) or not raw_pattern:
+            return {}, [f"[{rule_id}] 缺少合法的 pattern"]
+        flags = 0 if rule.get("case_sensitive", True) else re.IGNORECASE
+        try:
+            regex = re.compile(raw_pattern, flags)
+        except re.error as exc:
+            return {}, [f"[{rule_id}] 正则无效: {exc}"]
+    else:
+        if _rule_max_lines(rule) is None:
+            return {}, [f"[{rule_id}] code_lines 规则缺少非负整数 max_lines"]
 
     includes = [_glob_to_regex(p) for p in (rule.get("include") or ["**/*"]) if isinstance(p, str)]
     excludes = [_glob_to_regex(p) for p in (rule.get("exclude") or []) if isinstance(p, str)]
@@ -214,9 +300,15 @@ def _evaluate_rule(
             continue
         lines = _scan_lines(fp, text, ignore_comments)
         matched_lines: list[int] = []
-        for lineno, line in enumerate(lines, start=1):
-            for _ in regex.finditer(line):
-                matched_lines.append(lineno)
+        if kind == "code_lines":
+            for lineno, line in enumerate(lines, start=1):
+                if line.strip():
+                    matched_lines.append(lineno)
+        else:
+            assert regex is not None
+            for lineno, line in enumerate(lines, start=1):
+                for _ in regex.finditer(line):
+                    matched_lines.append(lineno)
         if matched_lines:
             hits[rel] = matched_lines
     return hits, []
@@ -226,7 +318,7 @@ def check_baseline_tamper(
     old_config: dict[str, Any],
     new_config: dict[str, Any],
 ) -> list[str]:
-    """Return violations if any rule was deleted or any file baseline increased."""
+    """Return violations if any rule/protected_path was deleted or any ceiling increased."""
     violations: list[str] = []
     old_rules = {
         str(r.get("id")): r
@@ -243,16 +335,73 @@ def check_baseline_tamper(
             violations.append(f"基线防篡改：规则 `{rule_id}` 被私自删除")
             continue
         new_rule = new_rules[rule_id]
+        old_kind = _rule_kind(old_rule)
+        new_kind = _rule_kind(new_rule)
+        if old_kind != new_kind:
+            violations.append(f"基线防篡改：规则 `{rule_id}` 类型被篡改 ({old_kind} -> {new_kind})")
+            continue
+        if old_kind == "regex" and old_rule.get("pattern") != new_rule.get("pattern"):
+            violations.append(f"基线防篡改：规则 `{rule_id}` 的 pattern 被私自修改")
+        old_includes = {str(x) for x in (old_rule.get("include") or ["**/*"]) if isinstance(x, str)}
+        new_includes = {str(x) for x in (new_rule.get("include") or ["**/*"]) if isinstance(x, str)}
+        removed_inc = sorted(old_includes - new_includes)
+        if removed_inc:
+            violations.append(
+                f"基线防篡改：规则 `{rule_id}` 的 include 范围被缩减（移除: {', '.join(removed_inc[:3])}）"
+            )
+        old_excludes = {str(x) for x in (old_rule.get("exclude") or []) if isinstance(x, str)}
+        new_excludes = {str(x) for x in (new_rule.get("exclude") or []) if isinstance(x, str)}
+        added_exc = sorted(new_excludes - old_excludes)
+        if added_exc:
+            violations.append(
+                f"基线防篡改：规则 `{rule_id}` 新增了 exclude 豁免（新增: {', '.join(added_exc[:3])}）"
+            )
+        default_old = 0
+        if old_kind == "code_lines":
+            old_max = _rule_max_lines(old_rule)
+            new_max = _rule_max_lines(new_rule)
+            if old_max is not None:
+                default_old = old_max
+                if new_max is not None and new_max > old_max:
+                    violations.append(
+                        f"基线防篡改：规则 `{rule_id}` 的 max_lines 被扩大 ({old_max} -> {new_max})"
+                    )
         old_base = old_rule.get("baseline") if isinstance(old_rule.get("baseline"), dict) else {}
         new_base = new_rule.get("baseline") if isinstance(new_rule.get("baseline"), dict) else {}
         for rel, raw_new in sorted(new_base.items()):
             if not isinstance(raw_new, int) or isinstance(raw_new, bool):
                 continue
-            raw_old = old_base.get(rel, 0)
-            old_val = raw_old if isinstance(raw_old, int) and not isinstance(raw_old, bool) else 0
+            raw_old = old_base.get(rel, default_old)
+            old_val = raw_old if isinstance(raw_old, int) and not isinstance(raw_old, bool) else default_old
             if raw_new > old_val:
                 violations.append(
                     f"基线防篡改：规则 `{rule_id}` 文件 `{rel}` 允许上限被扩大 ({old_val} -> {raw_new})"
+                )
+
+    old_prot_raw = old_config.get("protected_paths")
+    new_prot_raw = new_config.get("protected_paths")
+    old_prot = {
+        str(p.get("id")): p
+        for p in (old_prot_raw if isinstance(old_prot_raw, list) else [])
+        if isinstance(p, dict) and isinstance(p.get("id"), str) and p.get("id").strip()
+    }
+    new_prot = {
+        str(p.get("id")): p
+        for p in (new_prot_raw if isinstance(new_prot_raw, list) else [])
+        if isinstance(p, dict) and isinstance(p.get("id"), str) and p.get("id").strip()
+    }
+    for pid, old_p in sorted(old_prot.items()):
+        if pid not in new_prot:
+            violations.append(f"基线防篡改：红线规则 `{pid}` 被私自删除")
+            continue
+        new_p = new_prot[pid]
+        for field in ("branches", "paths"):
+            old_items = {str(x) for x in (old_p.get(field) or []) if isinstance(x, str)}
+            new_items = {str(x) for x in (new_p.get(field) or []) if isinstance(x, str)}
+            removed = sorted(old_items - new_items)
+            if removed:
+                violations.append(
+                    f"基线防篡改：红线规则 `{pid}` 的 {field} 被缩减（移除: {', '.join(removed[:3])}）"
                 )
     return violations
 
@@ -524,14 +673,180 @@ def check_escape_hatches_diff(root: Path, ref: str) -> list[str]:
     return violations
 
 
+def _current_branch(root: Path, branch_override: str | None = None) -> str:
+    """Resolve current branch name across local worktrees and GitHub Actions detached checkouts."""
+    if branch_override:
+        return branch_override.strip()
+    head_ref = os.environ.get("GITHUB_HEAD_REF", "").strip()
+    if head_ref:
+        return head_ref
+    gh_ref = os.environ.get("GITHUB_REF", "").strip()
+    gh_name = os.environ.get("GITHUB_REF_NAME", "").strip()
+    if gh_ref.startswith("refs/heads/") and gh_name:
+        return gh_name
+    proc = _run_git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    if proc and proc.returncode == 0:
+        return proc.stdout.strip()
+    return ""
+
+
+def _resolve_effective_base(root: Path, base_ref: str | None) -> tuple[str | None, str | None]:
+    """Resolve effective comparison commit (merge-base for branch diffs).
+
+    When `base_ref` is explicitly provided and cannot be resolved, returns an error message
+    instead of silently skipping git-backed protections.
+    """
+    if base_ref:
+        ref_ok = _run_git(root, ["rev-parse", "--verify", f"{base_ref}^{{commit}}"])
+        if ref_ok is None or ref_ok.returncode != 0 or not ref_ok.stdout.strip():
+            return None, f"无法解析基准提交 `--base {base_ref}`（请确认提交存在或仓库包含足够历史）"
+        target_sha = ref_ok.stdout.strip()
+        head_ok = _run_git(root, ["rev-parse", "--verify", "HEAD"])
+        if head_ok and head_ok.returncode == 0 and head_ok.stdout.strip():
+            mb = _run_git(root, ["merge-base", target_sha, head_ok.stdout.strip()])
+            if mb and mb.returncode == 0 and mb.stdout.strip():
+                return mb.stdout.strip(), None
+        return target_sha, None
+
+    head_ok = _run_git(root, ["rev-parse", "--verify", "HEAD"])
+    if head_ok is None or head_ok.returncode != 0 or not head_ok.stdout.strip():
+        return None, None
+    head_sha = head_ok.stdout.strip()
+
+    cur_branch = _current_branch(root)
+    if cur_branch in ("main", "master"):
+        candidates = (f"origin/{cur_branch}",)
+    else:
+        candidates = ("main", "origin/main", "master", "origin/master")
+
+    best_mb: str | None = None
+    best_dist: int | None = None
+    for candidate in candidates:
+        mb = _run_git(root, ["merge-base", candidate, head_sha])
+        if not (mb and mb.returncode == 0 and mb.stdout.strip()):
+            continue
+        base_sha = mb.stdout.strip()
+        if base_sha == head_sha:
+            dist = 0
+        else:
+            cnt = _run_git(root, ["rev-list", "--count", f"{base_sha}..{head_sha}"])
+            if not (cnt and cnt.returncode == 0 and cnt.stdout.strip().isdigit()):
+                continue
+            dist = int(cnt.stdout.strip())
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_mb = base_sha
+    return (best_mb or head_sha), None
+
+
+def _changed_files_for_branch(root: Path, effective_ref: str | None) -> list[str]:
+    """Collect changed/added/deleted paths across branch commits, staged index, working tree, and untracked files."""
+    changed: set[str] = set()
+
+    def _collect_diff(args: list[str]) -> None:
+        proc = _run_git(root, ["diff", "--name-only", "-z", "--no-renames", *args])
+        if proc and proc.returncode == 0:
+            for item in proc.stdout.split("\0"):
+                if item:
+                    changed.add(item)
+
+    if effective_ref:
+        # Working tree vs effective_ref AND staged index vs effective_ref (catches staged edits masked by worktree revert).
+        _collect_diff([effective_ref])
+        _collect_diff(["--cached", effective_ref])
+    # Also check staged vs HEAD directly so staged changes are never missed.
+    _collect_diff(["--cached"])
+
+    untracked = _run_git(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    if untracked and untracked.returncode == 0:
+        for item in untracked.stdout.split("\0"):
+            if item:
+                changed.add(item)
+    return sorted(changed)
+
+
+def _parse_protected_paths(
+    config: dict[str, Any],
+) -> tuple[list[tuple[str, list[re.Pattern[str]], list[re.Pattern[str]], str]], list[str]]:
+    """Validate and compile `protected_paths` entries regardless of ALLOW_GUARD_CHANGE."""
+    if "protected_paths" not in config:
+        return [], []
+    raw_rules = config.get("protected_paths")
+    if not isinstance(raw_rules, list):
+        return [], ["红线配置格式错误：`protected_paths` 必须是数组"]
+    if not raw_rules:
+        return [], []
+
+    errors: list[str] = []
+    seen_ids: set[str] = set()
+    parsed: list[tuple[str, list[re.Pattern[str]], list[re.Pattern[str]], str]] = []
+    for idx, entry in enumerate(raw_rules):
+        if not isinstance(entry, dict):
+            errors.append(f"红线配置格式错误：protected_paths[{idx}] 必须是对象")
+            continue
+        raw_id = entry.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            errors.append(f"红线配置格式错误：protected_paths[{idx}] 缺少非空字符串 id")
+            continue
+        pid = raw_id.strip()
+        if pid in seen_ids:
+            errors.append(f"红线配置格式错误：红线规则 id `{pid}` 重复")
+            continue
+        seen_ids.add(pid)
+        branch_pats = [_glob_to_regex(p) for p in (entry.get("branches") or []) if isinstance(p, str) and p]
+        path_pats = [_glob_to_regex(p) for p in (entry.get("paths") or []) if isinstance(p, str) and p]
+        if not branch_pats or not path_pats:
+            errors.append(f"红线配置格式错误：红线规则 `{pid}` 缺少非空 branches 或 paths")
+            continue
+        reason = str(entry.get("reason") or "受保护路径须人工审批修改")
+        parsed.append((pid, branch_pats, path_pats, reason))
+    return parsed, errors
+
+
+def check_protected_paths(
+    root: Path,
+    config: dict[str, Any],
+    *,
+    effective_ref: str | None = None,
+    branch: str | None = None,
+    include_schema_errors: bool = True,
+) -> list[str]:
+    """Block changes to red-line paths when running on matching restricted branches."""
+    parsed, schema_errors = _parse_protected_paths(config)
+    violations: list[str] = list(schema_errors) if include_schema_errors else []
+    if not parsed:
+        return violations
+
+    cur_branch = _current_branch(root, branch)
+    if not cur_branch:
+        return violations
+
+    matching_rules = [(pid, path_pats, reason) for pid, branch_pats, path_pats, reason in parsed
+                      if _matches_any(cur_branch, branch_pats)]
+    if not matching_rules:
+        return violations
+
+    changed = _changed_files_for_branch(root, effective_ref)
+    for pid, path_pats, reason in matching_rules:
+        hit_paths = [rel for rel in changed if _matches_any(rel, path_pats)]
+        if hit_paths:
+            preview = ", ".join(hit_paths[:5]) + (f" 等 {len(hit_paths)} 个文件" if len(hit_paths) > 5 else "")
+            violations.append(
+                f"分支红线拦截 [{pid}]（分支 `{cur_branch}`）：禁止修改受保护路径 `{preview}`（{reason}）"
+            )
+    return violations
+
+
 def evaluate_config(
     root: Path,
     config_path: Path | None,
     *,
     base_ref: str | None = None,
     block_escape_hatches: bool = False,
+    branch: str | None = None,
+    expected_config_rel: str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Return (violations, shrinkable_tips) for ratchet rules and anti-tamper checks."""
+    """Return (violations, shrinkable_tips) for ratchet rules, protected_paths, and anti-tamper checks."""
     config: dict[str, Any] = {"version": 1, "rules": []}
     if config_path is not None:
         try:
@@ -544,21 +859,53 @@ def evaluate_config(
 
     violations: list[str] = []
     tips: list[str] = []
-    ref = base_ref or "HEAD"
+
+    effective_ref, base_err = _resolve_effective_base(root, base_ref)
+    if base_err:
+        return [base_err], []
+
+    config_rel: str | None = expected_config_rel
+    if config_path is not None:
+        try:
+            config_rel = config_path.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            config_rel = expected_config_rel
+
+    _, prot_schema_errors = _parse_protected_paths(config)
+    violations.extend(prot_schema_errors)
 
     if os.environ.get("ALLOW_GUARD_CHANGE") != "1":
-        if config_path is not None:
-            try:
-                config_rel = config_path.resolve().relative_to(root.resolve()).as_posix()
-            except ValueError:
-                config_rel = None
-            if config_rel:
-                old_cfg = _git_show_json(root, ref, config_rel)
-                if old_cfg is not None:
+        old_cfg: dict[str, Any] | None = None
+        if effective_ref and config_rel:
+            old_raw = _git_show_text(root, effective_ref, config_rel)
+            if old_raw is not None:
+                try:
+                    parsed_old = json.loads(old_raw)
+                    if isinstance(parsed_old, dict):
+                        old_cfg = parsed_old
+                except json.JSONDecodeError:
+                    old_cfg = None
+                if config_path is None:
+                    violations.append(f"基线防篡改：受保护配置文件 `{config_rel}` 被私自删除")
+                elif old_cfg is not None:
                     violations.extend(check_baseline_tamper(old_cfg, config))
-        violations.extend(check_invariants_tamper(root, ref))
-        if block_escape_hatches or bool(config.get("block_escape_hatches", False)):
-            violations.extend(check_escape_hatches_diff(root, ref))
+        if effective_ref:
+            violations.extend(check_invariants_tamper(root, effective_ref))
+        # Enforce protected_paths from current config; if deleted, also enforce from baseline config.
+        prot_violations = check_protected_paths(
+            root,
+            config,
+            effective_ref=effective_ref,
+            branch=branch,
+            include_schema_errors=False,
+        )
+        if config_path is None and old_cfg is not None:
+            prot_violations.extend(
+                check_protected_paths(root, old_cfg, effective_ref=effective_ref, branch=branch)
+            )
+        violations.extend(prot_violations)
+        if effective_ref and (block_escape_hatches or bool(config.get("block_escape_hatches", False))):
+            violations.extend(check_escape_hatches_diff(root, effective_ref))
 
     rules = config.get("rules") or []
     if not rules:
@@ -569,6 +916,8 @@ def evaluate_config(
         if not isinstance(rule, dict):
             continue
         rule_id = str(rule.get("id") or "<unnamed>")
+        kind = _rule_kind(rule)
+        max_lines = _rule_max_lines(rule) if kind == "code_lines" else 0
         hits, rule_errors = _evaluate_rule(root, files, rule)
         violations.extend(rule_errors)
         if rule_errors:
@@ -584,15 +933,24 @@ def evaluate_config(
         for rel in all_paths:
             lines = hits.get(rel, [])
             cur = len(lines)
-            allowed = baseline.get(rel, 0)
+            default_cap = max_lines if (kind == "code_lines" and max_lines is not None) else 0
+            if kind == "code_lines":
+                allowed = max(default_cap, baseline[rel]) if rel in baseline else default_cap
+            else:
+                allowed = baseline.get(rel, 0)
             if cur > allowed:
-                sample = ",".join(str(x) for x in lines[:5])
-                more = f" 等 {len(lines)} 处" if len(lines) > 5 else ""
-                violations.append(
-                    f"[{rule_id}] {rel}: 当前 {cur} 处 > 基线 {allowed} 处（行号: {sample}{more}）"
-                )
-            elif cur < allowed:
-                tips.append(f"[{rule_id}] {rel}: {allowed} -> {cur}")
+                if kind == "code_lines":
+                    violations.append(
+                        f"[{rule_id}] {rel}: 有效代码 {cur} 行 > 上限 {allowed} 行"
+                    )
+                else:
+                    sample = ",".join(str(x) for x in lines[:5])
+                    more = f" 等 {len(lines)} 处" if len(lines) > 5 else ""
+                    violations.append(
+                        f"[{rule_id}] {rel}: 当前 {cur} 处 > 基线 {allowed} 处（行号: {sample}{more}）"
+                    )
+            elif rel in baseline and (cur < baseline[rel] or (kind == "code_lines" and baseline[rel] <= default_cap)):
+                tips.append(f"[{rule_id}] {rel}: {baseline[rel]} -> {cur}")
 
     return violations, tips
 
@@ -611,6 +969,8 @@ def shrink_config(root: Path, config_path: Path, *, write: bool = False) -> tupl
         if not isinstance(rule, dict):
             continue
         rule_id = str(rule.get("id") or "<unnamed>")
+        kind = _rule_kind(rule)
+        drop_at = (_rule_max_lines(rule) or 0) if kind == "code_lines" else 0
         hits, rule_errors = _evaluate_rule(root, files, rule)
         if rule_errors:
             continue
@@ -625,9 +985,16 @@ def shrink_config(root: Path, config_path: Path, *, write: bool = False) -> tupl
                 continue
             cur = len(hits.get(rel.replace("\\", "/"), []))
             tightened = min(old_val, cur)
-            if tightened < old_val:
-                changes.append(f"[{rule_id}] {rel}: {old_val} -> {tightened}")
-            if tightened > 0:
+            if tightened <= drop_at:
+                if kind == "code_lines" and drop_at > 0:
+                    changes.append(f"[{rule_id}] {rel}: {old_val} -> 移出基线（<= max_lines {drop_at}）")
+                elif tightened < old_val:
+                    changes.append(f"[{rule_id}] {rel}: {old_val} -> {tightened}")
+                else:
+                    changes.append(f"[{rule_id}] {rel}: {old_val} -> 移出基线")
+            else:
+                if tightened < old_val:
+                    changes.append(f"[{rule_id}] {rel}: {old_val} -> {tightened}")
                 new_baseline[rel] = tightened
         rule["baseline"] = new_baseline
 
@@ -690,6 +1057,10 @@ def _cmd_check(args: argparse.Namespace) -> int:
     cfg = Path(args.config)
     if not cfg.is_absolute():
         cfg = root / cfg
+    try:
+        expected_rel = cfg.resolve().relative_to(root).as_posix()
+    except ValueError:
+        expected_rel = None
     cfg_arg: Path | None = cfg if cfg.is_file() else None
     if cfg_arg is None and not args.allow_missing_config:
         print(f"未找到棘轮配置 {cfg}（可先运行 ratchet_guard.py init）", file=sys.stderr)
@@ -699,6 +1070,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         cfg_arg,
         base_ref=args.base,
         block_escape_hatches=args.block_escape_hatches,
+        expected_config_rel=expected_rel,
     )
     if tips:
         print("[ratchet] 以下基线可收紧（运行 ratchet_guard.py shrink --write）：")
