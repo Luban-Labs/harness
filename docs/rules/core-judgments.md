@@ -61,7 +61,7 @@
 ## 项目代码目录
 - 定义:不算项目代码的目录:.scratch、.git、.claude、.codex、node_modules、.venv、venv、__pycache__、dist、build、.next、target。
 - 唯一实现:`.claude/hooks/stop_evidence.py:excluded_dir`
-- 语义例外:同类判断(`judgment_twins.code_file`)与兄弟相似模块(`doc_sync.similar_modules`)另跳过测试目录与测试文件;Stop 兜底仍算测试。
+- 语义例外:同类判断/相似模块另跳过测试;返工线索另跳过 .md;Stop 仍算测试。
 - 待收口:无
 - 核对:`43e4d2e`
 
