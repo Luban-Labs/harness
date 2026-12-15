@@ -17,7 +17,7 @@ from judgment_twins import code_file
 from judgments import (checked_commit, inspect_project_file, missing_file, parse_section_fields, read_no_follow,
                        resolve_project_path, resolve_root, table_issues)
 from session_start import CORE_TABLE, archived_tasks, core_judgment_entries, markdown_fences
-from stop_evidence import git, git_root, shown
+from stop_evidence import excluded_dir, git, git_root, shown
 
 
 TIME_BUDGET = 1.5
@@ -26,6 +26,11 @@ LIST_LIMIT = 3
 ARCHIVE_THRESHOLD = 5
 SIMILAR_MIN_SHARED = 8
 LARGE_DOC_BYTES = 8192
+REWORK_FALLBACK_COMMITS = 50
+REWORK_FIX_THRESHOLD = 2
+REWORK_SHA_LIMIT = 5
+OBSERVATION_LIMIT = 15
+_UNSET = object()
 ARCHIVE = PurePosixPath(".scratch/archive")
 LINT_SUBJECT = "docs(lint):"
 OUTSIDE_DOC_EXCLUDED = frozenset({".scratch", ".agents", ".claude", "vendor", "node_modules"})
@@ -38,6 +43,9 @@ GLOB_META = frozenset("*?[]\\")
 FILE_SUFFIX = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}")
 LINK_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 MD_LINK = re.compile(r"(?<![!\\])\[[^\]\r\n]*\]\(([^)\r\n]+)\)")
+REVERT_SUBJECT = re.compile(r'^(?:revert(?:\([^)\r\n]*\))?!?:|revert\s+["“])', re.IGNORECASE)
+FIX_SUBJECT = re.compile(r"^fix(?:\([^)\r\n]*\))?!?:", re.IGNORECASE)
+OBSERVATION_LINE = re.compile(r"^\s*(?:[-*+]\s*)?观察\s*[:：]\s*(.+?)\s*$")
 
 
 def check_time(deadline):
@@ -516,7 +524,7 @@ def commit_doc_stats(root, deadline, commit, prefix=""):
     return total_bytes, len(core_judgment_entries(root, deadline, text=text)) if text is not None else 0
 
 
-def lint_trend(root, deadline, *, top=None, head=None):
+def lint_trend(root, deadline, *, top=None, head=None, lint_commit=_UNSET):
     """Compare committed blob bytes and card count between the latest docs(lint): commit and HEAD."""
     top = git_root(root, deadline) if top is None else top
     head = (git_head(root, deadline) if head is None else head) if top is not None else ""
@@ -524,7 +532,7 @@ def lint_trend(root, deadline, *, top=None, head=None):
         return [f"总字节: 0（尚无 {LINT_SUBJECT} 提交，按已提交内容计）", "判断表卡片: 0"]
     prefix = git_prefix(root, deadline, top)
     now_bytes, now_cards = commit_doc_stats(root, deadline, head, prefix=prefix)
-    commit = last_lint_commit(root, deadline, head=head)
+    commit = last_lint_commit(root, deadline, head=head) if lint_commit is _UNSET else lint_commit
     if not commit:
         return [f"总字节: {now_bytes}（尚无 {LINT_SUBJECT} 提交，按已提交内容计）", f"判断表卡片: {now_cards}"]
     prev_bytes, prev_cards = (now_bytes, now_cards) if commit == head else commit_doc_stats(root, deadline, commit, prefix=prefix)
@@ -535,6 +543,72 @@ def lint_trend(root, deadline, *, top=None, head=None):
     if now_cards <= prev_cards and now_bytes > prev_bytes:
         lines.append("膨胀: 卡片数没涨而文档字节在涨")
     return lines
+
+
+def rework_signals(root, deadline, *, top=None, head=None, lint_commit=_UNSET):
+    """Find reverts and non-markdown code/test files hit by >=2 fix commits since the latest docs(lint):."""
+    top = git_root(root, deadline) if top is None else top
+    head = (git_head(root, deadline) if head is None else head) if top is not None else ""
+    if not head:
+        return []
+    commit = last_lint_commit(root, deadline, head=head) if lint_commit is _UNSET else lint_commit
+    if commit == head:
+        return []
+    rev_args = (f"{commit}..{head}",) if commit else ("-n", str(REWORK_FALLBACK_COMMITS), head)
+    output = git_text(root, deadline, "--literal-pathspecs", "log", "--topo-order", "--no-merges",
+                      "--relative", "--no-renames", "--format=%x00%H%x1f%s", "--name-only", "-z", *rev_args)
+    commits, fields = [], iter(output.split("\0"))
+    for field in fields:
+        check_time(deadline)
+        if not field:
+            if header := next(fields, None):
+                sha, _, subject = header.partition("\x1f")
+                commits.append((sha, subject.rstrip("\r\n"), []))
+        elif commits:
+            files = commits[-1][2]
+            files.append(field if files else field.removeprefix("\n"))
+    reverts, fix_hits = [], defaultdict(list)
+    for sha, subject, files in commits:
+        check_time(deadline)
+        short = sha[:7]
+        if REVERT_SUBJECT.match(subject):
+            reverts.append(f"回退: {short} {subject}")
+        elif FIX_SUBJECT.match(subject):
+            for path in dict.fromkeys(files):
+                if not path or path.lower().endswith(".md"):
+                    continue
+                if any(excluded_dir(part) for part in PurePosixPath(path).parts[:-1]):
+                    continue
+                fix_hits[path].append(short)
+    repeated = []
+    for path, shas in sorted(fix_hits.items(), key=lambda item: (-len(item[1]), item[0])):
+        if len(shas) < REWORK_FIX_THRESHOLD:
+            continue
+        shown_shas = ", ".join(shas[:REWORK_SHA_LIMIT]) + ("…" if len(shas) > REWORK_SHA_LIMIT else "")
+        repeated.append(f"反复修复: {path}（{len(shas)} 次 fix: {shown_shas}）")
+    return [*reverts, *repeated]
+
+
+def last_lint_observations(root, deadline, *, top=None, head=None, lint_commit=_UNSET):
+    """Read unfenced 观察: lines from the latest docs(lint): commit body for cross-lint relay."""
+    top = git_root(root, deadline) if top is None else top
+    head = (git_head(root, deadline) if head is None else head) if top is not None else ""
+    if not head:
+        return []
+    commit = last_lint_commit(root, deadline, head=head) if lint_commit is _UNSET else lint_commit
+    if not commit:
+        return []
+    body = git_text(root, deadline, "show", "-s", "--format=%b", commit)
+    items = []
+    for line, fenced in markdown_fences(body.splitlines()):
+        check_time(deadline)
+        if fenced:
+            continue
+        if match := OBSERVATION_LINE.match(line):
+            text = match[1].strip()
+            if text and text not in ("无", "无。"):
+                items.append(text)
+    return items
 
 
 def link_exists(root, doc_path, raw_path):
@@ -698,6 +772,8 @@ def lint(root):
     root = Path(root).resolve()
     top = git_root(root, deadline)
     cards, drift, invalid_docs, documents, doc_bases, sizes, entries, unreadable, head = document_checks(root, deadline, top=top)
+    head = (git_head(root, deadline) if head is None else head) if top is not None else ""
+    lint_commit = last_lint_commit(root, deadline, head=head) if head else None
     missing = missing_citations(root, deadline, documents, doc_bases)
     shape, orphans = table_issues(root, entries=entries, deadline=deadline)
     absent = [(CORE_TABLE, name, path) for name, refs, _ in entries for path in dict(refs) if missing_file(root, path)]
@@ -713,14 +789,18 @@ def lint(root):
         ("孤儿详情", (f"{path}: {reason}" for path, reason in orphans)),
         ("兄弟目录同名相似模块", similar_modules(root, deadline)),
         ("文档字节", (f"{size} 字节  {path}" for path, size in sizes.items())),
-        ("较上次 lint", lint_trend(root, deadline, top=top, head=head)),
+        ("较上次 lint", lint_trend(root, deadline, top=top, head=head, lint_commit=lint_commit)),
         ("docs 外的大 Markdown", large_outside_markdown(root, deadline, top=top)),
+        ("返工线索", rework_signals(root, deadline, top=top, head=head, lint_commit=lint_commit)),
     )
     output = []
     for heading, items in groups:
         check_time(deadline)
         lines = [shown(item) for item in items]
         output.extend([f"{heading}（{len(lines)}）", *(f"  {line}" for line in lines)])
+    observations = [shown(item) for item in last_lint_observations(root, deadline, top=top, head=head, lint_commit=lint_commit)]
+    obs_note = f"，超上限 {OBSERVATION_LIMIT} 条，请晋升或淘汰" if len(observations) > OBSERVATION_LIMIT else ""
+    output.extend([f"上次观察（{len(observations)}{obs_note}）", *(f"  {line}" for line in observations)])
     check_time(deadline)
     print("\n".join(output))
 

@@ -952,7 +952,7 @@ class DocSyncTest(HookCase):
         self.assertNotIn("已收口卡", pending)
         self.assertNotIn("句号无卡", pending)
 
-        outside = result.stdout.split("docs 外的大 Markdown", 1)[1]
+        outside = result.stdout.split("docs 外的大 Markdown", 1)[1].split("\n返工线索", 1)[0]
         self.assertIn("docs 外的大 Markdown（2）", result.stdout)
         self.assertIn("9500 字节  sub/docs/nested.md", outside)
         self.assertIn("8193 字节  notes/big.md", outside)
@@ -976,7 +976,9 @@ class DocSyncTest(HookCase):
             with mock.patch.object(doc_sync, "lint_trend", side_effect=AssertionError("Stop must not run lint_trend")), \
                  mock.patch.object(doc_sync, "broken_links", side_effect=AssertionError("Stop must not run broken_links")), \
                  mock.patch.object(doc_sync, "open_pending_items", side_effect=AssertionError("Stop must not run open_pending_items")), \
-                 mock.patch.object(doc_sync, "large_outside_markdown", side_effect=AssertionError("Stop must not run large_outside_markdown")):
+                 mock.patch.object(doc_sync, "large_outside_markdown", side_effect=AssertionError("Stop must not run large_outside_markdown")), \
+                 mock.patch.object(doc_sync, "rework_signals", side_effect=AssertionError("Stop must not run rework_signals")), \
+                 mock.patch.object(doc_sync, "last_lint_observations", side_effect=AssertionError("Stop must not run last_lint_observations")):
                 doc_sync.reminder(self.root, self.root, self.root)
         finally:
             sys.path.remove(str(HOOKS))
@@ -1124,3 +1126,131 @@ class DocSyncTest(HookCase):
             trend,
         )
         self.assertNotIn("膨胀", trend)
+
+    def test_rework_signals_reports_reverts_and_repeated_fix_files(self):
+        self.write("src/app.py", "v = 1\n")
+        self.write("tests/test_app.py", "assert True\n")
+        self.write("src/once.py", "v = 1\n")
+        self.write("docs/notes.md", "v1\n")
+        self.commit("feat: initial")
+
+        # Baseline lint commit resets the rework window.
+        self.git("commit", "--allow-empty", "-qm", "docs(lint): baseline")
+
+        # Two fixes on src/app.py (one on a merged branch), two fixes on tests/test_app.py,
+        # one fix on src/once.py, two fixes on docs/notes.md and .scratch/spec.md (excluded),
+        # plus one git-style revert and one conventional revert (with empty tree).
+        self.write("src/app.py", "v = 2\n")
+        self.write("docs/notes.md", "v2\n")
+        self.write(".scratch/active/spec.md", f"Status: in-progress\n会话: {SESSION}\n\n## 验收\n- [x] [我] 已验\n\n## 进展\n")
+        fix1 = self.commit("fix: first patch")
+
+        self.git("switch", "-qc", "side-fix")
+        self.write("src/app.py", "v = 3\n")
+        self.write("src/once.py", "v = 2\n")
+        self.write("tests/test_app.py", "assert 1 == 1\n")
+        fix2 = self.commit("fix(core)!: second patch on branch")
+        self.git("switch", "-q", "-")
+        self.git("merge", "--no-ff", "-qm", "merge side-fix", "side-fix")
+
+        self.write("tests/test_app.py", "assert 2 == 2\n")
+        self.write("docs/notes.md", "v3\n")
+        self.write(".scratch/active/spec.md", f"Status: in-progress\n会话: {SESSION}\n\n## 验收\n- [x] [我] 已验\n\n## 进展\n- note\n")
+        fix3 = self.commit("fix(test): stabilize test")
+
+        self.git("commit", "--allow-empty", "-qm", 'Revert "feat: bad rollout"')
+        rev1 = self.git("rev-parse", "HEAD")
+        self.write("src/once.py", "v = 1\n")
+        rev2 = self.commit("revert(core): undo once")
+
+        result = self.lint()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        rework = result.stdout.split("返工线索", 1)[1].split("\n上次观察", 1)[0]
+        self.assertIn("返工线索（4）", result.stdout)
+        self.assertIn(f"回退: {rev2[:7]} revert(core): undo once", rework)
+        self.assertIn(f'回退: {rev1[:7]} Revert "feat: bad rollout"', rework)
+        self.assertIn(f"反复修复: src/app.py（2 次 fix: {fix2[:7]}, {fix1[:7]}）", rework)
+        self.assertIn(f"反复修复: tests/test_app.py（2 次 fix: {fix3[:7]}, {fix2[:7]}）", rework)
+        for ignored in ("src/once.py", "docs/notes.md", ".scratch/active/spec.md"):
+            self.assertNotIn(ignored, rework)
+
+        # Next docs(lint): resets rework window back to 0.
+        self.git("commit", "--allow-empty", "-qm", "docs(lint): clean slate")
+        cleared = self.lint()
+        self.assertEqual((cleared.returncode, cleared.stderr), (0, ""))
+        self.assertIn("返工线索（0）", cleared.stdout)
+
+    def test_last_lint_observations_reads_body_skips_fences_and_flags_overflow(self):
+        self.write("src/app.py", "v = 1\n")
+        self.commit("feat: initial")
+        self.assertIn("上次观察（0）", self.lint().stdout)
+
+        # First lint with 2 real observations, one fenced example, and one "无".
+        body = (
+            "docs(lint): first pass\n\n"
+            "摘要行不算观察。\n"
+            "观察: 路由改动漏更新前端表 | 计次: 2 | 证据: a1b2c3d\n"
+            "- 观察：Windows 路径大小写 | 计次: 1 | 证据: b2c3d4e\n"
+            "观察: 无\n"
+            "```md\n"
+            "观察: 围栏里的示例不能算\n"
+            "```\n"
+        )
+        self.git("commit", "--allow-empty", "-qm", body)
+        first = self.lint()
+        self.assertEqual((first.returncode, first.stderr), (0, ""))
+        obs = first.stdout.split("上次观察", 1)[1]
+        self.assertIn("上次观察（2）", first.stdout)
+        self.assertIn("路由改动漏更新前端表 | 计次: 2 | 证据: a1b2c3d", obs)
+        self.assertIn("Windows 路径大小写 | 计次: 1 | 证据: b2c3d4e", obs)
+        self.assertNotIn("围栏里的示例不能算", obs)
+        self.assertNotIn("超限", obs)
+
+        # Overflow (>15 items) in the latest docs(lint): commit flags overflow in header without inflating count.
+        overflow = "docs(lint): second pass\n\n" + "\n".join(
+            f"观察: 条目 {i} | 计次: 1 | 证据: {i:07x}" for i in range(1, 17)
+        )
+        self.git("commit", "--allow-empty", "-qm", overflow)
+        second = self.lint()
+        self.assertEqual((second.returncode, second.stderr), (0, ""))
+        obs2 = second.stdout.split("上次观察", 1)[1]
+        self.assertIn("上次观察（16，超上限 15 条，请晋升或淘汰）", second.stdout)
+        self.assertIn("条目 16 | 计次: 1 | 证据: 0000010", obs2)
+        self.assertNotIn("路由改动漏更新前端表", obs2)
+
+    def test_rework_signals_in_subdir_keeps_empty_reverts_and_repo_window(self):
+        # Subdirectory project with its own .scratch/ and docs/rules/core-judgments.md.
+        self.write("sub/.scratch/.gitkeep", "")
+        self.write("sub/docs/rules/core-judgments.md", "")
+        self.write("sub/mod.py", "v = 0\n")
+        self.commit("feat: init sub")
+        self.write("sub/mod.py", "v = 1\n")
+        self.commit("fix: old fix 1")
+        self.write("sub/mod.py", "v = 2\n")
+        self.commit("fix: old fix 2")
+
+        # Push 45 unrelated root commits + 2 sibling fixes + 1 empty revert + 2 new fixes in sub/ (50 commits total).
+        for i in range(45):
+            self.write("other/file.py", f"x = {i}\n")
+            self.commit(f"chore: other {i}")
+        self.write("other/sibling.py", "s = 1\n")
+        self.commit("fix: sibling 1")
+        self.write("other/sibling.py", "s = 2\n")
+        self.commit("fix: sibling 2")
+        self.git("commit", "--allow-empty", "-qm", 'Revert "empty in window"')
+        empty_rev = self.git("rev-parse", "HEAD")
+        self.write("sub/fresh.py", "a = 1\n")
+        f1 = self.commit("fix: fresh 1")
+        self.write("sub/fresh.py", "a = 2\n")
+        f2 = self.commit("fix: fresh 2")
+
+        sub = self.root / "sub"
+        res = subprocess.run([sys.executable, str(HOOKS / "doc_sync.py"), "lint"],
+                             cwd=sub, env=self.env, text=True, capture_output=True, timeout=20)
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        rework = res.stdout.split("返工线索", 1)[1].split("\n上次观察", 1)[0]
+        self.assertIn("返工线索（2）", res.stdout)
+        self.assertIn(f'回退: {empty_rev[:7]} Revert "empty in window"', rework)
+        self.assertIn(f"反复修复: fresh.py（2 次 fix: {f2[:7]}, {f1[:7]}）", rework)
+        self.assertNotIn("mod.py", rework)
+        self.assertNotIn("sibling.py", rework)
